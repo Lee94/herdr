@@ -1,4 +1,5 @@
-// Machine buttons, then one persistent workspace folder per directory, then the terminals in that workspace.
+// Machine buttons, then workspace folders and the terminals inside them.
+// A terminal can also be created on its own, outside any workspace.
 // Workspaces can be created, renamed, and kept independently of terminals.
 
 import { View, div, svg, image } from "gpui-kit";
@@ -25,6 +26,8 @@ import {
 const WORKSPACES_KEY = "arc.workspaces";
 const REMOVED_SPACES_KEY = "arc.removedSpaces";
 const SELECTED_WS_KEY = "arc.selectedWorkspace";
+const LOOSE_SPACES_KEY = "arc.looseSpaces";
+const PENDING_LOOSE_KEY = "arc.pendingLooseTerminal";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -187,6 +190,25 @@ function removeSavedWorkspace(machine, key, spaceIds = []) {
   }
 }
 
+// A space still on this machine, preferring one that has a terminal.
+function stayTarget(allSpaces, allPanes, machine, removedIds) {
+  const mine = allSpaces.filter((space) => (space.machine ?? null) === (machine ?? null) && !removedIds.has(space.id));
+  for (const space of mine) {
+    const tabs = new Set((space.tabs ?? []).map((tab) => tab.id));
+    const pane = allPanes.find((item) => tabs.has(item.tab));
+    if (pane) return { space, pane };
+  }
+  return mine.length ? { space: mine[0], pane: null } : null;
+}
+
+function focusSpacePane(space, pane) {
+  run("space.select", { id: space.id });
+  if (!pane) return;
+  if (pane.tab) run("tab.select", { id: pane.tab });
+  if (pane.pane) run("pane.focus", { pane: pane.pane });
+  else if (pane.terminal) run("pane.focus", { terminal: pane.terminal });
+}
+
 // Resolve a space's fixed workspace folder: prefers `space.folder` so `cd` inside
 // a terminal does not split or move the terminal to another workspace folder.
 function spaceFolder(space, allPanes) {
@@ -197,7 +219,28 @@ function spaceFolder(space, allPanes) {
   return String(firstCwd ?? "").trim() || "~";
 }
 
-function syncWorkspacesFromLive(allSpaces, allPanes) {
+// Spaces created by "New terminal" stay out of the workspace list.
+function syncLooseSpaces(allSpaces) {
+  const liveIds = new Set(allSpaces.map((s) => s.id));
+  const raw = Array.isArray(shared(LOOSE_SPACES_KEY)) ? shared(LOOSE_SPACES_KEY) : [];
+  let next = raw.filter((id) => liveIds.has(id));
+  const pending = shared(PENDING_LOOSE_KEY);
+  if (pending && typeof pending === "object") {
+    const known = new Set(Array.isArray(pending.known) ? pending.known : []);
+    const machine = pending.machine ?? null;
+    const fresh = allSpaces.filter((s) => (s.machine ?? null) === machine && !known.has(s.id) && !next.includes(s.id));
+    if (fresh.length) {
+      next = [...next, ...fresh.map((s) => s.id)];
+      setShared(PENDING_LOOSE_KEY, null);
+    }
+  }
+  if (next.length !== raw.length || next.some((id, i) => id !== raw[i])) {
+    setShared(LOOSE_SPACES_KEY, next);
+  }
+  return new Set(next);
+}
+
+function syncWorkspacesFromLive(allSpaces, allPanes, looseIds = new Set()) {
   const list = readWorkspaces();
   const liveIds = new Set(allSpaces.map((s) => s.id));
   const rawRemoved = Array.isArray(shared(REMOVED_SPACES_KEY)) ? shared(REMOVED_SPACES_KEY) : [];
@@ -208,7 +251,7 @@ function syncWorkspacesFromLive(allSpaces, allPanes) {
 
   let changed = false;
   for (const space of allSpaces) {
-    if (removed.has(space.id)) continue;
+    if (removed.has(space.id) || looseIds.has(space.id)) continue;
     const machine = space.machine ?? null;
     const folder = spaceFolder(space, allPanes);
     const key = normFolder(machine, folder);
@@ -236,7 +279,7 @@ function syncWorkspacesFromLive(allSpaces, allPanes) {
   return { workspaces: list, removed };
 }
 
-function groupsOf(machine, savedWorkspaces, mineSpaces, allPanes, removedIds = new Set()) {
+function groupsOf(machine, savedWorkspaces, mineSpaces, allPanes, removedIds = new Set(), looseIds = new Set()) {
   const groups = new Map();
   const ensure = (m, path, customName = "") => {
     const key = normFolder(m, path);
@@ -264,7 +307,7 @@ function groupsOf(machine, savedWorkspaces, mineSpaces, allPanes, removedIds = n
   }
 
   for (const space of mineSpaces) {
-    if (removedIds.has(space.id)) continue;
+    if (removedIds.has(space.id) || looseIds.has(space.id)) continue;
     const folder = spaceFolder(space, allPanes);
     const group = ensure(space.machine, folder, space.named ? space.name : "");
     if (!group.spaces.some((item) => item.id === space.id)) group.spaces.push(space);
@@ -397,6 +440,8 @@ export default class ArcSidebar extends View {
     this.picked = null;
     this.seenFocus = undefined;
     this.seenTerm = undefined;
+    // Set when focus clears because a terminal or space closed, before the next space is chosen.
+    this.pendingClose = false;
     this.folded = new Set(JSON.parse(localStorage.getItem("arc.folded") ?? "[]"));
   }
 
@@ -1004,26 +1049,62 @@ export default class ArcSidebar extends View {
     localStorage.setItem("arc.folded", JSON.stringify([...this.folded]));
   }
 
-  followFocus(allSpaces, allPanes) {
-    const focus = focused();
-    const id = focus?.space ?? null;
-    const term = focus?.terminal ?? null;
-    if (id === this.seenFocus && term === this.seenTerm) return;
-    this.seenFocus = id;
-    this.seenTerm = term;
-    const space = allSpaces.find((item) => item.id === id);
-    if (!space) return;
-    this.picked = space.machine ?? null;
+  noteFocusedWorkspace(space, allPanes, looseIds) {
+    if (looseIds.has(space.id)) return;
     const folder = spaceFolder(space, allPanes);
     const key = normFolder(space.machine, folder);
     setShared(SELECTED_WS_KEY, wsScopeKey(space.machine, key));
     if (this.folded.delete(`f:${key}`)) this.saveFolded();
   }
 
+  // Closing a terminal or workspace makes Herdr focus some other space, which may
+  // be on another machine. Stay on the machine the sidebar is showing. A later
+  // focus change whose previous space is still open is the user moving, so follow it.
+  followFocus(allSpaces, allPanes, looseIds = new Set(), removedIds = new Set()) {
+    const focus = focused();
+    const id = focus?.space ?? null;
+    const term = focus?.terminal ?? null;
+    if (id === this.seenFocus && term === this.seenTerm) return;
+
+    const prevId = this.seenFocus;
+    const prevTerm = this.seenTerm;
+    this.seenFocus = id;
+    this.seenTerm = term;
+
+    const space = id ? allSpaces.find((item) => item.id === id) : null;
+    if (prevId === undefined) {
+      if (!space) return;
+      this.picked = space.machine ?? null;
+      this.noteFocusedWorkspace(space, allPanes, looseIds);
+      return;
+    }
+
+    const prevSpaceGone = prevId != null && (!allSpaces.some((item) => item.id === prevId) || removedIds.has(prevId));
+    const prevTermGone = prevTerm != null && !allPanes.some((pane) => pane.terminal === prevTerm);
+    const closed = prevSpaceGone || prevTermGone || this.pendingClose;
+    if (!space) {
+      if (prevSpaceGone || prevTermGone) this.pendingClose = true;
+      return;
+    }
+
+    const nextMachine = space.machine ?? null;
+    if (closed && (nextMachine ?? null) !== (this.picked ?? null)) {
+      this.pendingClose = false;
+      const stay = stayTarget(allSpaces, allPanes, this.picked, removedIds);
+      if (stay) focusSpacePane(stay.space, stay.pane);
+      return;
+    }
+
+    this.pendingClose = false;
+    this.picked = nextMachine;
+    this.noteFocusedWorkspace(space, allPanes, looseIds);
+  }
+
   pick(machine, cx) {
     this.picked = machine ?? null;
     this.seenFocus = focused()?.space ?? null;
     this.seenTerm = focused()?.terminal ?? null;
+    this.pendingClose = false;
     if (narrow()) {
       setShared("sidebar.collapsed", false);
       run("layout.resize", { id: "sidebar", px: shared("sidebar.width") ?? 268 });
@@ -1044,8 +1125,10 @@ export default class ArcSidebar extends View {
       ?? group.spaces[0];
   }
 
-  openPane(space, pane) {
-    setShared(SELECTED_WS_KEY, wsScopeKey(space.machine, normFolder(space.machine, space.folder)));
+  openPane(space, pane, loose = false) {
+    if (!loose) {
+      setShared(SELECTED_WS_KEY, wsScopeKey(space.machine, normFolder(space.machine, space.folder)));
+    }
     run("space.select", { id: space.id });
     run("tab.select", { id: pane.tab });
     if (pane.pane) run("pane.focus", { pane: pane.pane });
@@ -1085,6 +1168,18 @@ export default class ArcSidebar extends View {
     run("tab.new", args);
   }
 
+  newTerminal() {
+    const machine = this.picked ?? null;
+    const pending = shared(PENDING_LOOSE_KEY);
+    if (!pending || (pending.machine ?? null) !== machine) {
+      const known = spaces()
+        .filter((s) => (s.machine ?? null) === machine)
+        .map((s) => s.id);
+      setShared(PENDING_LOOSE_KEY, { machine, known });
+    }
+    run("space.new", { machine: machine ?? "" });
+  }
+
   openNewWorkspace(machine) {
     openOverlay({
       mod: "arc-sidebar",
@@ -1112,10 +1207,10 @@ export default class ArcSidebar extends View {
     return machines().find((m) => m.name === machine)?.layout ?? "ready";
   }
 
-  machineMeta(machine, savedWorkspaces, allSpaces, allPanes, removedIds, t) {
+  machineMeta(machine, savedWorkspaces, allSpaces, allPanes, removedIds, looseIds, t) {
     const state = this.machineState(machine);
     const mine = allSpaces.filter((s) => (s.machine ?? null) === (machine ?? null));
-    const count = groupsOf(machine, savedWorkspaces, mine, allPanes, removedIds).length;
+    const count = groupsOf(machine, savedWorkspaces, mine, allPanes, removedIds, looseIds).length;
     const sub = state === "loading" ? "Connecting…"
       : state === "unavailable" ? "Offline"
       : count === 0 ? "No spaces"
@@ -1130,10 +1225,10 @@ export default class ArcSidebar extends View {
       .when(state === "loading", (el) => el.loop("opacity", { from: 0.3, to: 1, period: 900 }));
   }
 
-  button(machine, on, savedWorkspaces, allSpaces, allPanes, removedIds, t) {
+  button(machine, on, savedWorkspaces, allSpaces, allPanes, removedIds, looseIds, t) {
     const label = machine ?? "This PC";
     const remote = machine != null;
-    const { state, sub, dot } = this.machineMeta(machine, savedWorkspaces, allSpaces, allPanes, removedIds, t);
+    const { state, sub, dot } = this.machineMeta(machine, savedWorkspaces, allSpaces, allPanes, removedIds, looseIds, t);
     return h_flex()
       .id(`arc-m-${eid(machine)}`)
       .flex_1()
@@ -1164,12 +1259,12 @@ export default class ArcSidebar extends View {
         div().absolute().top(5).right(5).child(this.statusDot(state, dot, 5))));
   }
 
-  machineRows(names, savedWorkspaces, allSpaces, allPanes, removedIds, t) {
+  machineRows(names, savedWorkspaces, allSpaces, allPanes, removedIds, looseIds, t) {
     const cols = (find(layout(), "sidebar")?.size?.px ?? 268) >= 380 ? 3 : 2;
     const rows = [];
     for (let i = 0; i < names.length; i += cols) {
       const cells = names.slice(i, i + cols)
-        .map((m) => this.button(m, (m ?? null) === (this.picked ?? null), savedWorkspaces, allSpaces, allPanes, removedIds, t));
+        .map((m) => this.button(m, (m ?? null) === (this.picked ?? null), savedWorkspaces, allSpaces, allPanes, removedIds, looseIds, t));
       while (cells.length < cols) cells.push(div().flex_1().min_w(0));
       rows.push(h_flex().flex_none().gap(5).children(cells));
     }
@@ -1230,7 +1325,7 @@ export default class ArcSidebar extends View {
         .child(svg("mods/workspace-chrome/plus.svg").size(12)));
   }
 
-  terminal(space, pane, t) {
+  terminal(space, pane, t, loose = false) {
     const focus = focused();
     const on = pane.focused || (pane.terminal && focus?.terminal === pane.terminal);
     const label = termLabel(pane);
@@ -1238,7 +1333,7 @@ export default class ArcSidebar extends View {
       .id(`arc-t-${eid(pane.pane || pane.terminal)}`)
       .h(26)
       .flex_none()
-      .pl(28)
+      .pl(loose ? 8 : 28)
       .pr(8)
       .gap(7)
       .items_center()
@@ -1254,10 +1349,44 @@ export default class ArcSidebar extends View {
         width: 220,
         props: { tab: "pane", target: { pane: pane.pane, terminal: pane.terminal } },
       }))
-      .on_click(() => this.openPane(space, pane))
+      .on_click(() => this.openPane(space, pane, loose))
       .child(glyph(pane.program, 14, on ? t.foreground : t.dim))
       .child(div().flex_1().min_w(0).truncate().child(label))
       .when(Boolean(pane.status), (el) => el.child(div().size(6).rounded(3).flex_none().bg(t[pane.status] ?? t.unknown)));
+  }
+
+  looseSpace(space, t) {
+    const on = space.active || focused()?.space === space.id;
+    const label = space.name || "Terminal";
+    return h_flex()
+      .id(`arc-loose-${eid(space.id)}`)
+      .h(26)
+      .flex_none()
+      .px(8)
+      .gap(7)
+      .items_center()
+      .rounded(7)
+      .cursor_pointer()
+      .text_size(12.5)
+      .text_color(on ? t.foreground : t.muted)
+      .when(on, (el) => el.bg(t.raised))
+      .hover((s) => s.bg(on ? t.raised : t.hover).text_color(t.foreground))
+      .on_click(() => run("space.select", { id: space.id }))
+      .child(svg("mods/workspace-chrome/terminal.svg").size(14).flex_none().text_color(on ? t.foreground : t.dim))
+      .child(div().flex_1().min_w(0).truncate().child(label));
+  }
+
+  looseRows(spacesInMachine, allPanes, looseIds, t) {
+    const rows = [];
+    for (const space of spacesInMachine) {
+      if (!looseIds.has(space.id)) continue;
+      const tabs = new Map((space.tabs ?? []).map((tab) => [tab.id, tab]));
+      const terms = allPanes.filter((pane) => tabs.has(pane.tab));
+      terms.sort((a, b) => (tabs.get(a.tab)?.index ?? 0) - (tabs.get(b.tab)?.index ?? 0));
+      if (!terms.length) rows.push(this.looseSpace(space, t));
+      else for (const pane of terms) rows.push(this.terminal(space, pane, t, true));
+    }
+    return rows;
   }
 
   render() {
@@ -1267,9 +1396,10 @@ export default class ArcSidebar extends View {
 
     const allSpaces = spaces();
     const allPanes = panes();
-    const { workspaces: savedWorkspaces, removed: removedIds } = syncWorkspacesFromLive(allSpaces, allPanes);
+    const looseIds = syncLooseSpaces(allSpaces);
+    const { workspaces: savedWorkspaces, removed: removedIds } = syncWorkspacesFromLive(allSpaces, allPanes, looseIds);
 
-    this.followFocus(allSpaces, allPanes);
+    this.followFocus(allSpaces, allPanes, looseIds, removedIds);
     const t = theme();
     const names = this.machineNames(savedWorkspaces);
     if (!names.some((m) => (m ?? null) === (this.picked ?? null))) this.picked = null;
@@ -1280,7 +1410,7 @@ export default class ArcSidebar extends View {
         names.map((m) => {
           const on = (m ?? null) === (this.picked ?? null);
           const remote = m != null;
-          const { state, sub, dot } = this.machineMeta(m, savedWorkspaces, allSpaces, allPanes, removedIds, t);
+          const { state, sub, dot } = this.machineMeta(m, savedWorkspaces, allSpaces, allPanes, removedIds, looseIds, t);
           return div().id(`arc-rail-${eid(m)}`).size(32).flex_none().relative().flex().items_center().justify_center()
             .rounded(9)
             .cursor_pointer()
@@ -1299,18 +1429,24 @@ export default class ArcSidebar extends View {
 
     const mine = allSpaces.filter((s) => (s.machine ?? null) === (this.picked ?? null));
     const layoutState = machines().find((m) => (m.name ?? null) === (this.picked ?? null))?.layout;
-    const groups = groupsOf(this.picked, savedWorkspaces, mine, allPanes, removedIds);
-    const rows = [];
+    const groups = groupsOf(this.picked, savedWorkspaces, mine, allPanes, removedIds, looseIds);
+    const rows = this.looseRows(mine, allPanes, looseIds, t);
     for (const group of groups) {
       const open = !this.folded.has(`f:${group.key}`);
       rows.push(this.folder(group, open, t));
       if (open) for (const entry of group.entries) rows.push(this.terminal(entry.space, entry.pane, t));
     }
-    if (!groups.length) {
+    if (!groups.length && !rows.length) {
       if (layoutState === "loading" || layoutState === "unavailable") {
         const note = layoutState === "loading" ? "Loading…" : "Unavailable";
         rows.push(div().id("arc-empty").h(28).px(8).flex_none().text_size(12).text_color(t.dim).child(note));
       } else {
+        rows.push(h_flex().id("arc-empty-terminal").h(28).px(8).flex_none().gap(7).items_center().rounded(7)
+          .text_size(12).text_color(t.dim).cursor_pointer()
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_click(() => this.newTerminal())
+          .child(svg("mods/workspace-chrome/plus.svg").size(12))
+          .child("New terminal"));
         rows.push(h_flex().id("arc-empty-new").h(28).px(8).flex_none().gap(7).items_center().rounded(7)
           .text_size(12).text_color(t.dim).cursor_pointer()
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -1320,16 +1456,22 @@ export default class ArcSidebar extends View {
       }
     }
 
+    const iconButton = (id, icon, tip, action) =>
+      div().id(id).size(22).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim)
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip(tip)
+        .on_click(action)
+        .child(svg(`mods/workspace-chrome/${icon}.svg`).size(13));
+
     return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
-      .child(v_flex().flex_none().px(8).pt(10).gap(5).pb(8).children(this.machineRows(names, savedWorkspaces, allSpaces, allPanes, removedIds, t)))
+      .child(v_flex().flex_none().px(8).pt(10).gap(5).pb(8).children(this.machineRows(names, savedWorkspaces, allSpaces, allPanes, removedIds, looseIds, t)))
       .child(div().flex_none().h(1).mx(12).bg(t.border))
       .child(h_flex().flex_none().px(12).pt(7).pb(4).items_center().justify_between()
         .child(div().text_size(10).font_semibold().text_color(t.dim).child("SPACES"))
-        .child(div().id("arc-new-space").size(22).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim)
-          .hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .tooltip(`Add workspace on ${this.picked ?? "This PC"}`)
-          .on_click(() => this.openNewWorkspace(this.picked))
-          .child(svg("mods/workspace-chrome/folder-plus.svg").size(13))))
+        .child(h_flex().gap(2).items_center().children([
+          iconButton("arc-new-terminal", "plus", `New terminal on ${this.picked ?? "This PC"}`, () => this.newTerminal()),
+          iconButton("arc-new-space", "folder-plus", `Add workspace on ${this.picked ?? "This PC"}`, () => this.openNewWorkspace(this.picked)),
+        ])))
       .child(v_flex().flex_1().min_h(0).px(8).pt(2).pb(10).gap(1).overflow_y_scrollbar().mode("always").children(rows));
   }
 }

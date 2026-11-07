@@ -436,6 +436,148 @@ console.log("Running herdr-tailscale test suite...");
   menuView.runSpaceMenuItem("remove-workspace");
   assert.equal(sharedStore.get("arc.workspaces").length, 0, "Workspace should be removed from storage");
 
+  // Test 5h: New terminal is not filed into a workspace, even when its folder matches one
+  mockSpaces = [];
+  mockPanes = [];
+  runCalls.length = 0;
+  overlayCalls.length = 0;
+  tree = sidebar.render();
+  const emptyTerm = findById(tree, "arc-empty-terminal");
+  assert.ok(emptyTerm, "Empty sidebar should offer a terminal that is not a workspace");
+  const headerTerm = findById(tree, "arc-new-terminal");
+  assert.ok(headerTerm, "#arc-new-terminal button should exist beside Add workspace");
+  sharedStore.set("arc.workspaces", [{
+    key: "/home/developer/my-workspace",
+    machine: null,
+    path: "/home/developer/my-workspace",
+    name: "My Custom WS",
+  }]);
+  headerTerm._handlers.click({}, mockCx);
+  assert.equal(overlayCalls.length, 0, "New terminal must not open the workspace picker");
+  assert.equal(runCalls.length, 1, "New terminal should invoke run()");
+  assert.equal(runCalls[0].action, "space.new");
+  assert.equal(runCalls[0].args.machine, "");
+  assert.equal(runCalls[0].args.folder, undefined, "A free terminal must not be given a workspace folder");
+
+  mockSpaces = [{
+    id: "sp-loose",
+    machine: null,
+    folder: "/home/developer/my-workspace",
+    name: "scratch",
+    tabs: [{ id: "tab-l", index: 0 }],
+  }];
+  mockPanes = [{
+    space: "sp-loose",
+    tab: "tab-l",
+    pane: "pane-l",
+    terminal: "term-l",
+    title: "scratch-shell",
+  }];
+  tree = sidebar.render();
+  const savedAfter = sharedStore.get("arc.workspaces");
+  assert.equal(savedAfter.length, 1, "A free terminal must not create another workspace");
+  assert.deepEqual(sharedStore.get("arc.looseSpaces"), ["sp-loose"]);
+  assert.equal(sharedStore.get("arc.pendingLooseTerminal"), null);
+  const ids = [];
+  const walkIds = (node) => {
+    if (!node || typeof node !== "object") return;
+    if (typeof node._id === "string") ids.push(node._id);
+    for (const child of node._children ?? []) walkIds(child);
+  };
+  walkIds(tree);
+  const folderAt = ids.findIndex((id) => id.startsWith("arc-f-"));
+  const termAt = ids.findIndex((id) => id.startsWith("arc-t-"));
+  assert.ok(termAt >= 0, "Free terminal should render as its own row");
+  assert.ok(folderAt >= 0, "The existing workspace folder should still render");
+  assert.ok(termAt < folderAt, "Free terminal should sit outside the workspace folder");
+  assert.equal(ids.filter((id) => id.startsWith("arc-t-")).length, 1, "Free terminal should not also be listed inside the workspace");
+
+  // Test 5i: Deleting a terminal or workspace must not switch the sidebar to another machine.
+  mockMachines = [{ name: null, layout: "ready" }, { name: "remote", layout: "ready" }];
+  mockSpaces = [
+    {
+      id: "sp-local",
+      machine: null,
+      folder: "/home/developer/local-app",
+      name: "local-app",
+      active: false,
+      tabs: [{ id: "tab-local", index: 0 }],
+    },
+    {
+      id: "sp-remote",
+      machine: "remote",
+      folder: "/home/dev/remote-app",
+      name: "remote-app",
+      active: true,
+      tabs: [{ id: "tab-remote", index: 0 }],
+    },
+    {
+      id: "sp-remote-2",
+      machine: "remote",
+      folder: "/home/dev/other",
+      name: "other-remote",
+      active: false,
+      tabs: [{ id: "tab-remote-2", index: 0 }],
+    },
+  ];
+  mockPanes = [
+    { tab: "tab-local", pane: "pane-local", terminal: "term-local", title: "local-shell" },
+    { tab: "tab-remote", pane: "pane-remote", terminal: "term-remote", title: "remote-shell" },
+    { tab: "tab-remote-2", pane: "pane-remote-2", terminal: "term-remote-2", title: "other-shell" },
+  ];
+  mockFocused = { space: "sp-remote", terminal: "term-remote" };
+  sharedStore.set("arc.workspaces", [
+    { key: "/home/developer/local-app", machine: null, path: "/home/developer/local-app", name: "local-app" },
+    { key: "/home/dev/remote-app", machine: "remote", path: "/home/dev/remote-app", name: "remote-app" },
+    { key: "/home/dev/other", machine: "remote", path: "/home/dev/other", name: "other-remote" },
+  ]);
+  sharedStore.set("arc.looseSpaces", []);
+  sharedStore.set("arc.removedSpaces", []);
+  tree = sidebar.render();
+  assert.equal(sidebar.picked, "remote", "Focus on a remote terminal selects that machine");
+  assert.ok(collectText(tree).includes("other-remote"), "Sidebar lists the focused machine");
+  assert.ok(!collectText(tree).includes("local-app"), "Sidebar hides other machines' workspaces");
+
+  mockSpaces = mockSpaces.filter((s) => s.id !== "sp-remote");
+  mockPanes = mockPanes.filter((p) => p.terminal !== "term-remote");
+  mockFocused = { space: "sp-local", terminal: "term-local" };
+  runCalls.length = 0;
+  tree = sidebar.render();
+  assert.equal(sidebar.picked, "remote", "Closing a terminal must keep the sidebar on that machine");
+  assert.ok(collectText(tree).includes("other-remote"), "A remaining workspace on that machine stays listed");
+  assert.ok(!collectText(tree).includes("local-app"), "The sidebar must not follow focus onto another machine");
+  assert.ok(
+    runCalls.some((call) => call.action === "space.select" && call.args.id === "sp-remote-2"),
+    "Focus should move to a remaining space on the same machine",
+  );
+
+  mockFocused = { space: "sp-remote-2", terminal: "term-remote-2" };
+  tree = sidebar.render();
+  assert.equal(sidebar.picked, "remote", "Settling on the remaining space stays on that machine");
+
+  mockFocused = { space: "sp-local", terminal: "term-local" };
+  tree = sidebar.render();
+  assert.equal(sidebar.picked, null, "Focusing a terminal that is still open follows that machine");
+
+  mockFocused = { space: "sp-remote-2", terminal: "term-remote-2" };
+  tree = sidebar.render();
+  assert.equal(sidebar.picked, "remote");
+
+  mockSpaces = mockSpaces.filter((s) => s.id !== "sp-remote-2");
+  mockPanes = mockPanes.filter((p) => p.terminal !== "term-remote-2");
+  mockFocused = {};
+  tree = sidebar.render();
+  mockFocused = { space: "sp-local", terminal: "term-local" };
+  runCalls.length = 0;
+  tree = sidebar.render();
+  assert.equal(sidebar.picked, "remote", "Removing the last workspace must not switch machines");
+  assert.ok(!collectText(tree).includes("local-app"), "An empty machine stays selected after its workspace is removed");
+  assert.equal(
+    runCalls.some((call) => call.action === "space.select"),
+    false,
+    "With nothing left on this machine, do not select another machine's space",
+  );
+
   console.log("✓ arc-sidebar workspace & terminal separation validated");
 }
 
