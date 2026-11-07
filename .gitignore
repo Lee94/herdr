@@ -1,0 +1,7 @@
+node_modules/
+*.log
+.DS_Store
+Thumbs.db
+
+# Herdr writes this type stub into an installed mod. It is not source.
+**/gpui-kit.d.ts

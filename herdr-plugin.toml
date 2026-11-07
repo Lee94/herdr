@@ -1,0 +1,160 @@
+id = "herdr.tailscale"
+name = "Tailscale Remote Manager"
+version = "0.1.0"
+min_herdr_version = "0.9.0"
+description = "Connect to Tailscale tailnets, browse peers, launch remote SSH/Herdr sessions in panes/tabs/workspaces, and manage Herdr remote machines over Tailscale."
+platforms = ["windows", "linux", "macos"]
+
+[[startup]]
+command = [
+  "node",
+  "-e",
+  "import('url').then(u=>import(u.pathToFileURL((process.env.HERDR_PLUGIN_ROOT||'.')+'/src/cli.mjs').href))",
+  "--",
+  "startup"
+]
+platforms = ["windows", "linux", "macos"]
+
+[[panes]]
+id = "dashboard"
+title = "Tailscale Remote Manager"
+description = "Interactive Tailscale control panel and remote host connector"
+placement = "popup"
+width = "84%"
+height = "80%"
+command = [
+  "node",
+  "-e",
+  "import('url').then(u=>import(u.pathToFileURL((process.env.HERDR_PLUGIN_ROOT||'.')+'/src/cli.mjs').href))",
+  "--",
+  "pane",
+  "dashboard"
+]
+platforms = ["windows", "linux", "macos"]
+
+[[panes]]
+id = "peers"
+title = "Tailscale Peers"
+description = "Compact split-pane monitor for Tailscale peers and quick SSH connections"
+placement = "split"
+command = [
+  "node",
+  "-e",
+  "import('url').then(u=>import(u.pathToFileURL((process.env.HERDR_PLUGIN_ROOT||'.')+'/src/cli.mjs').href))",
+  "--",
+  "pane",
+  "peers"
+]
+platforms = ["windows", "linux", "macos"]
+
+[[actions]]
+id = "open-dashboard"
+title = "Tailscale: Open Remote Manager"
+description = "Open the interactive Tailscale status and remote host connection popup"
+contexts = ["global", "workspace", "tab", "pane"]
+command = [
+  "node",
+  "-e",
+  "import('url').then(u=>import(u.pathToFileURL((process.env.HERDR_PLUGIN_ROOT||'.')+'/src/cli.mjs').href))",
+  "--",
+  "action",
+  "open-dashboard"
+]
+platforms = ["windows", "linux", "macos"]
+
+[[actions]]
+id = "open-peers-split"
+title = "Tailscale: Open Peers Split Panel"
+description = "Open a split pane listing Tailscale peers alongside the current pane"
+contexts = ["workspace", "tab", "pane"]
+command = [
+  "node",
+  "-e",
+  "import('url').then(u=>import(u.pathToFileURL((process.env.HERDR_PLUGIN_ROOT||'.')+'/src/cli.mjs').href))",
+  "--",
+  "action",
+  "open-peers-split"
+]
+platforms = ["windows", "linux", "macos"]
+
+[[actions]]
+id = "tailscale-up"
+title = "Tailscale: Connect (tailscale up)"
+description = "Bring the local Tailscale connection up and notify Herdr"
+contexts = ["global", "workspace", "tab", "pane"]
+command = [
+  "node",
+  "-e",
+  "import('url').then(u=>import(u.pathToFileURL((process.env.HERDR_PLUGIN_ROOT||'.')+'/src/cli.mjs').href))",
+  "--",
+  "action",
+  "tailscale-up"
+]
+platforms = ["windows", "linux", "macos"]
+
+[[actions]]
+id = "tailscale-down"
+title = "Tailscale: Disconnect (tailscale down)"
+description = "Disconnect the local Tailscale node from the tailnet"
+contexts = ["global", "workspace", "tab", "pane"]
+command = [
+  "node",
+  "-e",
+  "import('url').then(u=>import(u.pathToFileURL((process.env.HERDR_PLUGIN_ROOT||'.')+'/src/cli.mjs').href))",
+  "--",
+  "action",
+  "tailscale-down"
+]
+platforms = ["windows", "linux", "macos"]
+
+[[actions]]
+id = "quick-connect"
+title = "Tailscale: Quick Connect Remote Host"
+description = "Connect to the selected Tailscale IP/host or last connected peer in a split pane"
+contexts = ["workspace", "tab", "pane", "selection"]
+command = [
+  "node",
+  "-e",
+  "import('url').then(u=>import(u.pathToFileURL((process.env.HERDR_PLUGIN_ROOT||'.')+'/src/cli.mjs').href))",
+  "--",
+  "action",
+  "quick-connect"
+]
+platforms = ["windows", "linux", "macos"]
+
+[[actions]]
+id = "sync-machines"
+title = "Tailscale: Sync Online Peers to Herdr Machines"
+description = "Check status of saved Tailscale Herdr machines and sync online peers"
+contexts = ["global", "workspace", "tab", "pane"]
+command = [
+  "node",
+  "-e",
+  "import('url').then(u=>import(u.pathToFileURL((process.env.HERDR_PLUGIN_ROOT||'.')+'/src/cli.mjs').href))",
+  "--",
+  "action",
+  "sync-machines"
+]
+platforms = ["windows", "linux", "macos"]
+
+[[actions]]
+id = "status-notify"
+title = "Tailscale: Show Network Status Notification"
+description = "Display current Tailscale IP, tailnet status, and online peer count"
+contexts = ["global", "workspace", "tab", "pane"]
+command = [
+  "node",
+  "-e",
+  "import('url').then(u=>import(u.pathToFileURL((process.env.HERDR_PLUGIN_ROOT||'.')+'/src/cli.mjs').href))",
+  "--",
+  "action",
+  "status-notify"
+]
+platforms = ["windows", "linux", "macos"]
+
+[[link_handlers]]
+id = "tailscale-uri"
+title = "Connect via Tailscale SSH"
+pattern = "^ts://([^/\\s]+)(?:/(.*))?$"
+action = "quick-connect"
+platforms = ["windows", "linux", "macos"]

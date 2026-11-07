@@ -1,0 +1,32 @@
+{
+  "name": "herdr",
+  "version": "0.1.0",
+  "description": "Personal Herdr mods, layouts, and the Tailscale plugin",
+  "type": "module",
+  "main": "src/cli.mjs",
+  "bin": {
+    "herdr-tailscale": "src/cli.mjs"
+  },
+  "scripts": {
+    "start": "node src/cli.mjs pane dashboard",
+    "status": "node src/cli.mjs status",
+    "peers": "node src/cli.mjs peers",
+    "doctor": "node src/cli.mjs doctor",
+    "install:app": "node install-herdr-app.mjs",
+    "test": "node test/test.mjs"
+  },
+  "keywords": [
+    "herdr",
+    "herdr-mod",
+    "herdr-layout",
+    "herdr-plugin",
+    "tailscale",
+    "ssh",
+    "remote",
+    "terminal"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "license": "MIT"
+}
