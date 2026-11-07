@@ -1,8 +1,30 @@
-// Machine buttons, then one folder per directory, then the terminals in that directory.
+// Machine buttons, then one persistent workspace folder per directory, then the terminals in that workspace.
+// Workspaces can be created, renamed, and kept independently of terminals.
 
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
-import { spaces, machines, panes, focused, run, openOverlay, theme, shared, setShared, layout } from "herdr";
+import { v_flex, h_flex, InputState, Input, Scrollbar } from "gpui-base";
+import {
+  spaces,
+  machines,
+  panes,
+  focused,
+  run,
+  openOverlay,
+  closeOverlay,
+  props,
+  exec,
+  home,
+  pickFolder,
+  window,
+  theme,
+  shared,
+  setShared,
+  layout,
+} from "herdr";
+
+const WORKSPACES_KEY = "arc.workspaces";
+const REMOVED_SPACES_KEY = "arc.removedSpaces";
+const SELECTED_WS_KEY = "arc.selectedWorkspace";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -34,12 +56,12 @@ function worst(list) {
 
 function winPath(machine, path) {
   if (/^[A-Za-z]:[\\/]/.test(path ?? "")) return true;
-  return machine == null && !String(path ?? "").startsWith("/");
+  return machine == null && !String(path ?? "").startsWith("/") && !String(path ?? "").startsWith("~");
 }
 
 function normFolder(machine, path) {
   let p = String(path ?? "").trim();
-  if (!p) return "";
+  if (!p) return "~";
   if (winPath(machine, p)) {
     p = p.replace(/\//g, "\\");
     if (p.length > 3) p = p.replace(/\\+$/, "");
@@ -49,14 +71,21 @@ function normFolder(machine, path) {
   return p;
 }
 
+function wsScopeKey(machine, key) {
+  return `${machine ?? ""}::${key}`;
+}
+
 function baseName(path) {
   const parts = String(path ?? "").replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] ?? "";
 }
 
 function folderLabel(group) {
+  if (group.customName) return group.customName;
+  const namedSpace = group.spaces.find((s) => s.named && s.name);
+  if (namedSpace) return namedSpace.name;
   const raw = String(group.path ?? "").trim();
-  if (!raw || raw === "~") return group.spaces.find((s) => s.named)?.name || group.spaces[0]?.name || "Home";
+  if (!raw || raw === "~") return group.spaces[0]?.name || "Home";
   const base = baseName(raw);
   if (!base || /^[A-Za-z]:$/.test(base)) return group.spaces[0]?.name || raw;
   return base;
@@ -83,31 +112,169 @@ function glyph(program, size, color) {
     : image(program.icon).w(size).h(size).flex_none();
 }
 
-function groupsOf(mine, all) {
-  const groups = new Map();
-  const ensure = (machine, path) => {
+function readWorkspaces() {
+  let raw = shared(WORKSPACES_KEY);
+  if (!Array.isArray(raw)) {
+    try {
+      const local = JSON.parse(localStorage.getItem(WORKSPACES_KEY) ?? "null");
+      if (Array.isArray(local)) raw = local;
+    } catch {}
+  }
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const machine = item.machine ? String(item.machine) : null;
+    const path = String(item.path ?? "").trim() || "~";
     const key = normFolder(machine, path);
+    const scope = wsScopeKey(machine, key);
+    if (seen.has(scope)) continue;
+    seen.add(scope);
+    out.push({
+      key,
+      machine,
+      path,
+      name: String(item.name ?? "").trim(),
+    });
+  }
+  return out;
+}
+
+function writeWorkspaces(list) {
+  try {
+    localStorage.setItem(WORKSPACES_KEY, JSON.stringify(list));
+  } catch {}
+  setShared(WORKSPACES_KEY, list);
+}
+
+function addOrUpdateWorkspace(machine, rawPath, customName) {
+  const normMachine = machine ? String(machine) : null;
+  const path = String(rawPath ?? "").trim() || "~";
+  const key = normFolder(normMachine, path);
+  const list = readWorkspaces();
+  const existing = list.find((w) => (w.machine ?? null) === normMachine && w.key === key);
+  if (existing) {
+    if (path && (!existing.path || existing.path === "~")) existing.path = path;
+    if (customName !== undefined) existing.name = String(customName).trim();
+  } else {
+    list.push({
+      key,
+      machine: normMachine,
+      path,
+      name: customName ? String(customName).trim() : "",
+    });
+  }
+  writeWorkspaces(list);
+  setShared(SELECTED_WS_KEY, wsScopeKey(normMachine, key));
+  return { key, machine: normMachine, path };
+}
+
+function removeSavedWorkspace(machine, key, spaceIds = []) {
+  const normMachine = machine ? String(machine) : null;
+  if (spaceIds.length) {
+    const removed = new Set(Array.isArray(shared(REMOVED_SPACES_KEY)) ? shared(REMOVED_SPACES_KEY) : []);
+    for (const id of spaceIds) removed.add(id);
+    setShared(REMOVED_SPACES_KEY, [...removed]);
+  }
+  const next = readWorkspaces().filter((w) => !((w.machine ?? null) === normMachine && w.key === key));
+  writeWorkspaces(next);
+  if (shared(SELECTED_WS_KEY) === wsScopeKey(normMachine, key)) {
+    setShared(SELECTED_WS_KEY, null);
+  }
+  for (const id of spaceIds) {
+    run("space.close", { id, confirmed: true });
+  }
+}
+
+// Resolve a space's fixed workspace folder: prefers `space.folder` so `cd` inside
+// a terminal does not split or move the terminal to another workspace folder.
+function spaceFolder(space, allPanes) {
+  const explicit = String(space?.folder ?? "").trim();
+  if (explicit) return explicit;
+  const tabs = new Set((space?.tabs ?? []).map((t) => t.id));
+  const firstCwd = allPanes.find((p) => tabs.has(p.tab) && p.cwd)?.cwd;
+  return String(firstCwd ?? "").trim() || "~";
+}
+
+function syncWorkspacesFromLive(allSpaces, allPanes) {
+  const list = readWorkspaces();
+  const liveIds = new Set(allSpaces.map((s) => s.id));
+  const rawRemoved = Array.isArray(shared(REMOVED_SPACES_KEY)) ? shared(REMOVED_SPACES_KEY) : [];
+  const removed = new Set(rawRemoved.filter((id) => liveIds.has(id)));
+  if (removed.size !== rawRemoved.length) {
+    setShared(REMOVED_SPACES_KEY, [...removed]);
+  }
+
+  let changed = false;
+  for (const space of allSpaces) {
+    if (removed.has(space.id)) continue;
+    const machine = space.machine ?? null;
+    const folder = spaceFolder(space, allPanes);
+    const key = normFolder(machine, folder);
+    const existing = list.find((w) => (w.machine ?? null) === machine && w.key === key);
+    if (!existing) {
+      list.push({
+        key,
+        machine,
+        path: folder,
+        name: space.named && space.name ? space.name : "",
+      });
+      changed = true;
+    } else {
+      if (folder && folder !== "~" && (!existing.path || existing.path === "~")) {
+        existing.path = folder;
+        changed = true;
+      }
+      if (space.named && space.name && !existing.name) {
+        existing.name = space.name;
+        changed = true;
+      }
+    }
+  }
+  if (changed) writeWorkspaces(list);
+  return { workspaces: list, removed };
+}
+
+function groupsOf(machine, savedWorkspaces, mineSpaces, allPanes, removedIds = new Set()) {
+  const groups = new Map();
+  const ensure = (m, path, customName = "") => {
+    const key = normFolder(m, path);
     let group = groups.get(key);
     if (!group) {
-      group = { key, path: path || "", machine, spaces: [], entries: [] };
+      group = {
+        key,
+        path: path || "~",
+        machine: m ?? null,
+        customName: customName || "",
+        spaces: [],
+        entries: [],
+      };
       groups.set(key, group);
-    } else if (path && !group.path) group.path = path;
+    } else {
+      if (path && path !== "~" && (!group.path || group.path === "~")) group.path = path;
+      if (customName && !group.customName) group.customName = customName;
+    }
     return group;
   };
-  for (const space of mine) {
+
+  for (const ws of savedWorkspaces) {
+    if ((ws.machine ?? null) !== (machine ?? null)) continue;
+    ensure(machine, ws.path, ws.name);
+  }
+
+  for (const space of mineSpaces) {
+    if (removedIds.has(space.id)) continue;
+    const folder = spaceFolder(space, allPanes);
+    const group = ensure(space.machine, folder, space.named ? space.name : "");
+    if (!group.spaces.some((item) => item.id === space.id)) group.spaces.push(space);
     const tabs = new Map((space.tabs ?? []).map((tab) => [tab.id, tab]));
-    const terms = all.filter((pane) => tabs.has(pane.tab));
-    if (!terms.length) {
-      const group = ensure(space.machine, space.folder);
-      if (!group.spaces.some((item) => item.id === space.id)) group.spaces.push(space);
-      continue;
-    }
+    const terms = allPanes.filter((pane) => tabs.has(pane.tab));
     for (const pane of terms) {
-      const group = ensure(space.machine, pane.cwd || space.folder);
-      if (!group.spaces.some((item) => item.id === space.id)) group.spaces.push(space);
       group.entries.push({ pane, space, tab: tabs.get(pane.tab) });
     }
   }
+
   const list = [...groups.values()];
   for (const group of list) {
     group.entries.sort((a, b) => (a.space.index - b.space.index) || ((a.tab?.index ?? 0) - (b.tab?.index ?? 0)));
@@ -116,37 +283,740 @@ function groupsOf(mine, all) {
   const counts = {};
   for (const group of list) counts[group.label] = (counts[group.label] ?? 0) + 1;
   for (const group of list) {
+    if (group.customName) continue;
     const parent = parentLabel(group.path);
     if (counts[group.label] > 1 && parent) group.label = `${parent}/${group.label}`;
   }
   return list;
 }
 
+function parentDirOf(path) {
+  const raw = String(path ?? "").trim();
+  if (!raw || raw === "/" || raw === "~") return null;
+  if (/^[A-Za-z]:\\?$/.test(raw)) return null;
+  if (/^[A-Za-z]:[\\/]/.test(raw)) {
+    const clean = raw.replace(/[\\/]+$/, "");
+    const idx = Math.max(clean.lastIndexOf("\\"), clean.lastIndexOf("/"));
+    if (idx <= 2) return `${clean.slice(0, 2)}\\`;
+    return clean.slice(0, idx);
+  }
+  const clean = raw.replace(/\/+$/, "");
+  const idx = clean.lastIndexOf("/");
+  if (idx < 0) return null;
+  if (idx === 0) return "/";
+  return clean.slice(0, idx);
+}
+
+function joinDirPath(base, name) {
+  const raw = String(base ?? "").trim();
+  if (!raw || raw === "/") return `/${name}`;
+  if (/^[A-Za-z]:[\\/]?$/.test(raw)) return `${raw.slice(0, 2)}\\${name}`;
+  const sep = raw.includes("\\") ? "\\" : "/";
+  return `${raw.replace(/[\\/]+$/, "")}${sep}${name}`;
+}
+
+async function listDirectoriesOnMachine(targetPath, on) {
+  const windowsList = async () => {
+    const escaped = String(targetPath ?? "").replace(/['‘’‚‛]/g, "$&$&");
+    const ps = [
+      "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);",
+      "& { param($p)",
+      "  $t = if (-not $p -or $p -eq '~') { $HOME } elseif ($p.StartsWith('~/') -or $p.StartsWith('~\\')) { Join-Path $HOME $p.Substring(2) } else { $p };",
+      "  $resolved = (Resolve-Path -LiteralPath $t -ErrorAction Stop).Path;",
+      "  $dirs = @(Get-ChildItem -LiteralPath $resolved -Directory -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 400 -ExpandProperty Name);",
+      "  @{ path = $resolved; dirs = $dirs } | ConvertTo-Json -Compress",
+      `} '${escaped}'`,
+    ].join(" ");
+    const r = await exec("powershell", ["-NoProfile", "-Command", ps], { on });
+    if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Cannot read folder").trim());
+    const parsed = JSON.parse(r.stdout || "{}");
+    const dirs = Array.isArray(parsed.dirs) ? parsed.dirs : parsed.dirs ? [parsed.dirs] : [];
+    return { path: parsed.path || targetPath, dirs };
+  };
+
+  if (!on && window()?.platform === "windows") return windowsList();
+
+  const shScript = [
+    'target="$1"',
+    'if [ -z "$target" ] || [ "$target" = "~" ]; then target="$HOME";',
+    'elif [ "${target#~/}" != "$target" ]; then target="$HOME/${target#~/}"; fi',
+    'cd -- "$target" 2>/dev/null || exit 1',
+    'pwd',
+    'n=0',
+    'for p in * .[!.]* ..?*; do',
+    '  [ -d "$p" ] || continue',
+    '  [ "$p" = ".git" ] && continue',
+    '  printf "%s\\0" "$p"',
+    '  n=$((n+1))',
+    '  [ "$n" -ge 400 ] && break',
+    'done',
+  ].join("\n");
+
+  let r;
+  try {
+    r = await exec("sh", ["-c", shScript, "arc-dirs", String(targetPath ?? "")], { on });
+  } catch (e) {
+    if (on && String(e).includes("cannot start sh")) return windowsList();
+    throw e;
+  }
+  if (r.code !== 0) throw new Error((r.stderr || "Directory not found or not accessible").trim());
+  const out = r.stdout ?? "";
+  const nl = out.indexOf("\n");
+  const resolved = (nl >= 0 ? out.slice(0, nl) : out).trim();
+  const rest = nl >= 0 ? out.slice(nl + 1) : "";
+  const dirs = rest.split("\0").filter(Boolean);
+  return { path: resolved || targetPath, dirs };
+}
+
+async function gitCheckoutKind(folder, on) {
+  if (!folder || folder === "~") return null;
+  const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd: folder, on }).catch(() => null);
+  const common = await exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: folder, on }).catch(() => null);
+  if (!top || !common || top.code !== 0 || common.code !== 0) return null;
+  return common.stdout.trim() === `${top.stdout.trim()}/.git` ? "main" : "linked";
+}
+
 export default class ArcSidebar extends View {
-  init() {
+  init(_props, cx) {
+    const p = props() ?? {};
+    this.mode = p.mode ?? "sidebar";
+
+    if (this.mode === "folder-picker") {
+      this.initFolderPicker(p, cx);
+      return;
+    }
+    if (this.mode === "space-menu") {
+      this.initSpaceMenu(p, cx);
+      return;
+    }
+    if (this.mode === "rename-space") {
+      this.initRenameSpace(p, cx);
+      return;
+    }
+
     this.picked = null;
     this.seenFocus = undefined;
     this.seenTerm = undefined;
     this.folded = new Set(JSON.parse(localStorage.getItem("arc.folded") ?? "[]"));
   }
 
+  // ---- Folder Picker Dialog (Local & Remote) ----------------------------
+
+  initFolderPicker(p, cx) {
+    this.pickerMachine = p.machine ?? null;
+    this.userHome = this.pickerMachine ? "~" : (home() || "~");
+    this.currentDir = this.userHome;
+    this.dirs = [];
+    this.loadingDir = true;
+    this.dirError = "";
+    this.showHidden = false;
+    this.pathText = this.currentDir;
+    this.nameText = "";
+
+    this.pathInput = InputState.new({ value: this.currentDir, placeholder: "Folder path…" });
+    this.pathInput.on("change", (_e, cx) => {
+      this.pathText = this.pathInput.value();
+      this.dirError = "";
+      cx.notify();
+    });
+    this.pathInput.on("submit", (_e, cx) => {
+      const typed = this.pathText.trim();
+      if (typed && typed !== this.currentDir) {
+        this.loadPickerDir(typed, cx);
+      } else {
+        this.confirmPicker(this.currentDir, cx);
+      }
+    });
+    this.pathFocused = true;
+    this.pathInput.on("focus", (_e, cx) => { this.pathFocused = true; cx.notify(); });
+    this.pathInput.on("blur", (_e, cx) => { this.pathFocused = false; cx.notify(); });
+
+    this.nameInput = InputState.new({ value: "", placeholder: "Custom workspace name (optional)" });
+    this.nameInput.on("change", (_e, cx) => {
+      this.nameText = this.nameInput.value();
+      cx.notify();
+    });
+    this.nameInput.on("submit", (_e, cx) => {
+      this.confirmPicker(this.pathText.trim() || this.currentDir, cx);
+    });
+    this.nameFocused = false;
+    this.nameInput.on("focus", (_e, cx) => { this.nameFocused = true; cx.notify(); });
+    this.nameInput.on("blur", (_e, cx) => { this.nameFocused = false; cx.notify(); });
+
+    this.handle = cx.focus_handle();
+    this.pathInput.focus();
+    cx.timer.after(400, () => this.pathInput.focus());
+    this.loadPickerDir(this.currentDir, cx, true);
+  }
+
+  loadPickerDir(targetPath, cx, initial = false) {
+    this.loadingDir = true;
+    this.dirError = "";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await listDirectoriesOnMachine(targetPath, this.pickerMachine);
+        if (initial && res.path) this.userHome = res.path;
+        this.currentDir = res.path || targetPath;
+        this.pathText = this.currentDir;
+        this.pathInput.set_value(this.currentDir);
+        this.dirs = (res.dirs ?? []).sort((a, b) => {
+          const ah = a.startsWith(".");
+          const bh = b.startsWith(".");
+          if (ah !== bh) return ah ? 1 : -1;
+          return a.localeCompare(b);
+        });
+      } catch (e) {
+        this.dirError = String(e?.message ?? e);
+      } finally {
+        this.loadingDir = false;
+        cx.notify();
+      }
+    });
+  }
+
+  pickNativeFolder(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const picked = await pickFolder({ prompt: "Add Workspace" });
+        if (picked) {
+          this.confirmPicker(picked, cx);
+        }
+      } catch (e) {
+        this.dirError = String(e?.message ?? e);
+        cx.notify();
+      }
+    });
+  }
+
+  confirmPicker(folderPath, _cx) {
+    const clean = String(folderPath ?? "").trim();
+    if (!clean) return;
+    addOrUpdateWorkspace(this.pickerMachine, clean, this.nameText.trim());
+    closeOverlay(props()?.overlay);
+  }
+
+  renderFolderPicker() {
+    const t = theme();
+    const machineLabel = this.pickerMachine ?? "This PC";
+    const parent = parentDirOf(this.currentDir);
+    const visibleDirs = this.dirs.filter((d) => this.showHidden || !d.startsWith("."));
+
+    const smallBtn = (id, label, onClick, active = false) =>
+      h_flex()
+        .id(id)
+        .h(28)
+        .px(9)
+        .items_center()
+        .rounded(6)
+        .border_1()
+        .border_color(active ? t.accent : t.input)
+        .bg(active ? t.accent + "22" : t.raised)
+        .text_size(11.5)
+        .text_color(active ? t.foreground : t.muted)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click(onClick)
+        .child(label);
+
+    return v_flex()
+      .id("arc-folder-picker")
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          closeOverlay(props()?.overlay);
+          cx.stop_propagation();
+        }
+      })
+      .size_full()
+      .min_h(0)
+      .p(16)
+      .gap(10)
+      .bg(t.popover)
+      .text_color(t.foreground)
+      .text_size(13)
+      .child(
+        h_flex()
+          .items_center()
+          .gap(8)
+          .child(svg("mods/workspace-chrome/folder-plus.svg").size(16).text_color(t.accent))
+          .child(div().font_semibold().text_size(14.5).child("Add Workspace"))
+          .child(
+            h_flex()
+              .px(7)
+              .py(2)
+              .gap(5)
+              .items_center()
+              .rounded(5)
+              .bg(t.raised)
+              .border_1()
+              .border_color(t.border)
+              .text_size(11)
+              .text_color(t.muted)
+              .child(svg(`mods/workspace-chrome/${this.pickerMachine ? "server" : "monitor"}.svg`).size(11))
+              .child(machineLabel),
+          )
+          .child(div().flex_1())
+          .when(!this.pickerMachine, (el) =>
+            el.child(smallBtn("fp-native", "System Picker…", (_e, cx) => this.pickNativeFolder(cx))),
+          )
+          .child(div().text_size(11).text_color(t.dim).child("Esc")),
+      )
+      .child(
+        h_flex()
+          .gap(6)
+          .items_center()
+          .child(
+            Input.new(this.pathInput)
+              .flex_1()
+              .h(32)
+              .px(10)
+              .items_center()
+              .rounded(7)
+              .border_1()
+              .border_color(this.pathFocused ? t.accent : t.input)
+              .bg(t.background)
+              .text_size(12.5)
+              .text_color(t.foreground),
+          )
+          .child(smallBtn("fp-go", "Open", (_e, cx) => this.loadPickerDir(this.pathText.trim() || "~", cx)))
+          .child(
+            smallBtn("fp-up", "↑ Up", (_e, cx) => {
+              if (parent) this.loadPickerDir(parent, cx);
+            }),
+          )
+          .child(smallBtn("fp-home", "~", (_e, cx) => this.loadPickerDir(this.userHome || "~", cx)))
+          .child(
+            smallBtn(
+              "fp-hidden",
+              ".files",
+              (_e, cx) => {
+                this.showHidden = !this.showHidden;
+                cx.notify();
+              },
+              this.showHidden,
+            ),
+          ),
+      )
+      .when(Boolean(this.dirError), (el) =>
+        el.child(div().px(4).text_size(12).text_color(t.blocked).child(this.dirError)),
+      )
+      .child(
+        div()
+          .relative()
+          .flex_1()
+          .min_h(0)
+          .rounded(8)
+          .border_1()
+          .border_color(t.border)
+          .bg(t.background)
+          .child(
+            v_flex()
+              .id("fp-list")
+              .size_full()
+              .p(6)
+              .gap(1)
+              .overflow_y_scroll()
+              .when(Boolean(parent) && !this.loadingDir, (el) =>
+                el.child(
+                  h_flex()
+                    .id("fp-row-parent")
+                    .h(28)
+                    .px(8)
+                    .gap(8)
+                    .items_center()
+                    .rounded(6)
+                    .cursor_pointer()
+                    .text_color(t.muted)
+                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    .on_click((_e, cx) => this.loadPickerDir(parent, cx))
+                    .child(svg("mods/workspace-chrome/folder.svg").size(14).text_color(t.dim))
+                    .child(div().flex_1().child(".. (Parent folder)")),
+                ),
+              )
+              .when(this.loadingDir, (el) =>
+                el.child(
+                  h_flex()
+                    .p(10)
+                    .gap(8)
+                    .items_center()
+                    .text_size(12)
+                    .text_color(t.dim)
+                    .child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900))
+                    .child(`Loading folders on ${machineLabel}…`),
+                ),
+              )
+              .when(!this.loadingDir && visibleDirs.length === 0, (el) =>
+                el.child(div().p(10).text_size(12).text_color(t.dim).child("No subdirectories in this folder.")),
+              )
+              .children(
+                this.loadingDir
+                  ? []
+                  : visibleDirs.map((dirName, i) => {
+                      const fullPath = joinDirPath(this.currentDir, dirName);
+                      return h_flex()
+                        .id(`fp-dir-${i}`)
+                        .h(29)
+                        .px(8)
+                        .gap(8)
+                        .items_center()
+                        .rounded(6)
+                        .cursor_pointer()
+                        .hover((s) => s.bg(t.hover))
+                        .on_click((_e, cx) => this.loadPickerDir(fullPath, cx))
+                        .child(svg("mods/workspace-chrome/folder.svg").size(14).flex_none().text_color(t.muted))
+                        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(dirName))
+                        .child(
+                          div()
+                            .id(`fp-pick-${i}`)
+                            .px(8)
+                            .py(2)
+                            .rounded(5)
+                            .border_1()
+                            .border_color(t.border)
+                            .bg(t.raised)
+                            .text_size(11)
+                            .text_color(t.muted)
+                            .hover((s) => s.bg(t.accent).text_color(t.accent_foreground).border_color(t.accent))
+                            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                            .on_click((_e, cx) => {
+                              cx.stop_propagation();
+                              this.confirmPicker(fullPath, cx);
+                            })
+                            .child("Select"),
+                        );
+                    }),
+              ),
+          )
+          .child(Scrollbar.vertical("fp-list").mode("always").absolute().inset_0()),
+      )
+      .child(
+        Input.new(this.nameInput)
+          .h(30)
+          .px(10)
+          .items_center()
+          .rounded(7)
+          .border_1()
+          .border_color(this.nameFocused ? t.accent : t.input)
+          .bg(t.background)
+          .text_size(12)
+          .text_color(t.foreground),
+      )
+      .child(
+        h_flex()
+          .justify_between()
+          .items_center()
+          .gap(8)
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .text_size(11.5)
+              .text_color(t.dim)
+              .child(`Target: ${this.pathText.trim() || this.currentDir}`),
+          )
+          .child(
+            h_flex()
+              .gap(8)
+              .child(
+                h_flex()
+                  .id("fp-cancel")
+                  .h(30)
+                  .px(12)
+                  .items_center()
+                  .rounded(7)
+                  .border_1()
+                  .border_color(t.input)
+                  .bg(t.raised)
+                  .text_size(12.5)
+                  .text_color(t.foreground)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover))
+                  .on_click(() => closeOverlay(props()?.overlay))
+                  .child("Cancel"),
+              )
+              .child(
+                h_flex()
+                  .id("fp-confirm")
+                  .h(30)
+                  .px(14)
+                  .items_center()
+                  .rounded(7)
+                  .bg(t.solid)
+                  .text_size(12.5)
+                  .font_medium()
+                  .text_color(t.solid_foreground)
+                  .cursor_pointer()
+                  .hover((s) => s.opacity(0.88))
+                  .on_click((_e, cx) => this.confirmPicker(this.pathText.trim() || this.currentDir, cx))
+                  .child("Add Workspace"),
+              ),
+          ),
+      );
+  }
+
+  // ---- Workspace Context Menu Popup -------------------------------------
+
+  initSpaceMenu(p, cx) {
+    this.at = 0;
+    this.gitKind = null;
+    this.handle = cx.focus_handle();
+    this.handle.focus();
+    if (p.path && p.path !== "~") {
+      cx.spawn(async (cx) => {
+        this.gitKind = await gitCheckoutKind(p.path, p.machine).catch(() => null);
+        cx.notify();
+      });
+    }
+  }
+
+  spaceMenuItems() {
+    const p = props() ?? {};
+    const spaceIds = Array.isArray(p.spaceIds) ? p.spaceIds : p.spaceId ? [p.spaceId] : [];
+    const items = [
+      ["New terminal", "plus", "new-terminal"],
+      ["Rename workspace", "square-pen", "rename-workspace"],
+    ];
+    if (this.gitKind) {
+      items.push(["New worktree", "git-branch", "worktree-new"]);
+      items.push(["Open worktree", "git-branch", "worktree-open"]);
+    }
+    if (this.gitKind === "linked" && p.spaceId) {
+      items.push(["Remove worktree", "git-branch", "worktree-remove"]);
+    }
+    if (spaceIds.length > 0) {
+      items.push(["Close terminals", "minus", "close-terminals"]);
+    }
+    items.push(["Remove workspace", "x", "remove-workspace"]);
+    return items;
+  }
+
+  runSpaceMenuItem(action) {
+    const p = props() ?? {};
+    const spaceIds = Array.isArray(p.spaceIds) ? p.spaceIds : p.spaceId ? [p.spaceId] : [];
+    closeOverlay(p.overlay);
+
+    if (action === "new-terminal") {
+      if (p.spaceId) {
+        const args = { space: p.spaceId };
+        if (p.path && p.path !== "~") args.folder = p.path;
+        run("tab.new", args);
+      } else {
+        const args = { machine: p.machine ?? "" };
+        if (p.path && p.path !== "~") args.folder = p.path;
+        if (p.customName) args.name = p.customName;
+        run("space.new", args);
+      }
+      return;
+    }
+
+    if (action === "rename-workspace") {
+      openOverlay({
+        mod: "arc-sidebar",
+        kind: "dialog",
+        width: 380,
+        height: 210,
+        props: {
+          mode: "rename-space",
+          workspaceKey: p.workspaceKey,
+          machine: p.machine ?? null,
+          path: p.path,
+          value: p.customName || p.label || "",
+          spaceIds,
+        },
+      });
+      return;
+    }
+
+    if (action === "worktree-new" || action === "worktree-open" || action === "worktree-remove") {
+      const wtAction = action.replace("worktree-", "");
+      openOverlay({
+        mod: "worktree",
+        kind: "dialog",
+        ...(wtAction === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }),
+        props: {
+          ...(p.spaceId ? { space: p.spaceId } : {}),
+          folder: p.path,
+          machine: p.machine ?? null,
+          action: wtAction,
+        },
+      });
+      return;
+    }
+
+    if (action === "close-terminals") {
+      for (const id of spaceIds) {
+        run("space.close", { id, confirmed: true });
+      }
+      return;
+    }
+
+    if (action === "remove-workspace") {
+      removeSavedWorkspace(p.machine ?? null, p.workspaceKey ?? normFolder(p.machine, p.path), spaceIds);
+    }
+  }
+
+  renderSpaceMenu() {
+    const t = theme();
+    const list = this.spaceMenuItems();
+    return v_flex()
+      .id("arc-space-menu")
+      .track_focus(this.handle)
+      .w_full()
+      .min_h(0)
+      .p(5)
+      .bg(t.popover)
+      .text_size(12.8)
+      .on_key_down((e, cx) => {
+        if (e.key === "down") this.at = (this.at + 1) % list.length;
+        else if (e.key === "up") this.at = (this.at + list.length - 1) % list.length;
+        else if (e.key === "enter") this.runSpaceMenuItem(list[this.at]?.[2]);
+        else if (e.key === "escape") closeOverlay(props()?.overlay);
+        else return;
+        cx.stop_propagation();
+        cx.notify();
+      })
+      .children(
+        list.map((it, i) => {
+          const [label, icon, action] = it;
+          const sepBefore = i > 0 && (action === "close-terminals" || action === "remove-workspace" || (action === "worktree-new" && list[i - 1][2] === "rename-workspace"));
+          return v_flex()
+            .when(sepBefore, (el) => el.child(div().mx(7).my(4).h(1).bg(t.border)))
+            .child(
+              h_flex()
+                .id(`arc-smi-${i}`)
+                .h(31)
+                .px(8)
+                .gap(9)
+                .rounded(7)
+                .items_center()
+                .justify_between()
+                .text_color(action === "remove-workspace" ? t.blocked : t.foreground)
+                .when(i === this.at, (el) => el.bg(t.selected))
+                .hover((s) => s.bg(t.hover))
+                .on_click(() => this.runSpaceMenuItem(action))
+                .child(svg(`mods/workspace-chrome/${icon}.svg`).size(14).flex_none().text_color(action === "remove-workspace" ? t.blocked : t.muted))
+                .child(div().flex_1().child(label)),
+            );
+        }),
+      );
+  }
+
+  // ---- Workspace Rename Dialog ------------------------------------------
+
+  initRenameSpace(p, cx) {
+    this.renameText = p.value ?? "";
+    this.renameInput = InputState.new({ value: this.renameText, placeholder: "Leave empty to use folder name" });
+    if (this.renameText) {
+      this.renameInput.set_selected_range({ start: 0, end: this.renameText.length });
+    }
+    this.renameInput.on("change", (_e, cx) => {
+      this.renameText = this.renameInput.value();
+      cx.notify();
+    });
+    this.renameInput.on("submit", () => this.submitRename());
+    this.renameFocused = true;
+    this.renameInput.on("focus", (_e, cx) => { this.renameFocused = true; cx.notify(); });
+    this.renameInput.on("blur", (_e, cx) => { this.renameFocused = false; cx.notify(); });
+    this.renameInput.focus();
+    cx.timer.after(400, () => this.renameInput.focus());
+    this.handle = cx.focus_handle();
+  }
+
+  submitRename() {
+    const p = props() ?? {};
+    const name = this.renameText.trim();
+    closeOverlay(p.overlay);
+    addOrUpdateWorkspace(p.machine ?? null, p.path, name);
+    const spaceIds = Array.isArray(p.spaceIds) ? p.spaceIds : [];
+    for (const id of spaceIds) {
+      run("space.rename", { id, name });
+    }
+  }
+
+  renderRenameSpace() {
+    const t = theme();
+    const p = props() ?? {};
+    const button = (id, text, primary, action) =>
+      h_flex()
+        .id(id)
+        .h(32)
+        .px(14)
+        .items_center()
+        .rounded(8)
+        .border_1()
+        .border_color(primary ? t.solid : t.input)
+        .bg(primary ? t.solid : t.raised)
+        .text_color(primary ? t.solid_foreground : t.foreground)
+        .text_size(12.5)
+        .font_medium()
+        .cursor_pointer()
+        .hover((s) => s.opacity(0.88))
+        .on_click(action)
+        .child(text);
+
+    return v_flex()
+      .id("arc-rename-space")
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          closeOverlay(p.overlay);
+          cx.stop_propagation();
+        }
+      })
+      .w_full()
+      .min_h(0)
+      .p(18)
+      .bg(t.popover)
+      .text_color(t.foreground)
+      .child(
+        h_flex()
+          .items_center()
+          .child(div().flex_1().text_size(15).font_semibold().child("Rename Workspace"))
+          .child(div().text_size(11).text_color(t.dim).child("Esc")),
+      )
+      .child(div().pt(14).pb(6).text_size(11.5).text_color(t.dim).child("Name (leave empty for folder name)"))
+      .child(
+        Input.new(this.renameInput)
+          .h(36)
+          .px(10)
+          .rounded(9)
+          .border_1()
+          .border_color(this.renameFocused ? t.accent : t.input)
+          .bg(t.background)
+          .text_size(12.8)
+          .text_color(t.foreground),
+      )
+      .child(
+        h_flex()
+          .pt(18)
+          .gap(8)
+          .justify_end()
+          .child(button("arc-rn-cancel", "Cancel", false, () => closeOverlay(p.overlay)))
+          .child(button("arc-rn-save", "Save", true, () => this.submitRename())),
+      );
+  }
+
+  // ---- Main Sidebar View ------------------------------------------------
+
   saveFolded() {
     localStorage.setItem("arc.folded", JSON.stringify([...this.folded]));
   }
 
-  followFocus() {
+  followFocus(allSpaces, allPanes) {
     const focus = focused();
     const id = focus?.space ?? null;
     const term = focus?.terminal ?? null;
     if (id === this.seenFocus && term === this.seenTerm) return;
     this.seenFocus = id;
     this.seenTerm = term;
-    const space = spaces().find((item) => item.id === id);
+    const space = allSpaces.find((item) => item.id === id);
     if (!space) return;
     this.picked = space.machine ?? null;
-    const pane = panes().find((item) => item.terminal && item.terminal === term)
-      ?? panes().find((item) => item.pane && item.pane === focus?.pane);
-    const key = normFolder(space.machine, pane?.cwd || space.folder);
+    const folder = spaceFolder(space, allPanes);
+    const key = normFolder(space.machine, folder);
+    setShared(SELECTED_WS_KEY, wsScopeKey(space.machine, key));
     if (this.folded.delete(`f:${key}`)) this.saveFolded();
   }
 
@@ -175,41 +1045,64 @@ export default class ArcSidebar extends View {
   }
 
   openPane(space, pane) {
+    setShared(SELECTED_WS_KEY, wsScopeKey(space.machine, normFolder(space.machine, space.folder)));
     run("space.select", { id: space.id });
     run("tab.select", { id: pane.tab });
     if (pane.pane) run("pane.focus", { pane: pane.pane });
     else if (pane.terminal) run("pane.focus", { terminal: pane.terminal });
   }
 
-  openGroup(group) {
+  openGroup(group, cx) {
+    const scope = wsScopeKey(group.machine, group.key);
+    setShared(SELECTED_WS_KEY, scope);
+    if (this.folded.delete(`f:${group.key}`)) this.saveFolded();
     const focus = focused();
     const current = group.entries.find((entry) => entry.pane.focused || (entry.pane.terminal && focus?.terminal === entry.pane.terminal));
     const entry = current ?? group.entries[0];
     if (!entry) {
       const space = this.primarySpace(group);
       if (space) run("space.select", { id: space.id });
+      else cx?.notify();
       return;
     }
     this.openPane(entry.space, entry.pane);
   }
 
   addTerminal(group) {
+    const scope = wsScopeKey(group.machine, group.key);
+    setShared(SELECTED_WS_KEY, scope);
+    if (this.folded.delete(`f:${group.key}`)) this.saveFolded();
     const space = this.primarySpace(group);
     if (!space) {
-      const args = { machine: this.picked ?? "" };
-      if (group.path) args.folder = group.path;
+      const args = { machine: group.machine ?? this.picked ?? "" };
+      if (group.path && group.path !== "~") args.folder = group.path;
+      if (group.customName) args.name = group.customName;
       run("space.new", args);
       return;
     }
     const args = { space: space.id };
-    if (group.path) args.folder = group.path;
+    if (group.path && group.path !== "~") args.folder = group.path;
     run("tab.new", args);
   }
 
-  machineNames() {
+  openNewWorkspace(machine) {
+    openOverlay({
+      mod: "arc-sidebar",
+      kind: "dialog",
+      width: 540,
+      height: 460,
+      props: {
+        mode: "folder-picker",
+        machine: machine ?? null,
+      },
+    });
+  }
+
+  machineNames(savedWorkspaces) {
     const remote = new Set([
       ...machines().map((m) => m.name).filter(Boolean),
       ...spaces().map((s) => s.machine).filter(Boolean),
+      ...savedWorkspaces.map((w) => w.machine).filter(Boolean),
     ]);
     return [null, ...[...remote].sort()];
   }
@@ -219,9 +1112,10 @@ export default class ArcSidebar extends View {
     return machines().find((m) => m.name === machine)?.layout ?? "ready";
   }
 
-  machineMeta(machine, t) {
+  machineMeta(machine, savedWorkspaces, allSpaces, allPanes, removedIds, t) {
     const state = this.machineState(machine);
-    const count = spaces().filter((s) => (s.machine ?? null) === (machine ?? null)).length;
+    const mine = allSpaces.filter((s) => (s.machine ?? null) === (machine ?? null));
+    const count = groupsOf(machine, savedWorkspaces, mine, allPanes, removedIds).length;
     const sub = state === "loading" ? "Connecting…"
       : state === "unavailable" ? "Offline"
       : count === 0 ? "No spaces"
@@ -236,10 +1130,10 @@ export default class ArcSidebar extends View {
       .when(state === "loading", (el) => el.loop("opacity", { from: 0.3, to: 1, period: 900 }));
   }
 
-  button(machine, on, t) {
+  button(machine, on, savedWorkspaces, allSpaces, allPanes, removedIds, t) {
     const label = machine ?? "This PC";
     const remote = machine != null;
-    const { state, sub, dot } = this.machineMeta(machine, t);
+    const { state, sub, dot } = this.machineMeta(machine, savedWorkspaces, allSpaces, allPanes, removedIds, t);
     return h_flex()
       .id(`arc-m-${eid(machine)}`)
       .flex_1()
@@ -270,12 +1164,12 @@ export default class ArcSidebar extends View {
         div().absolute().top(5).right(5).child(this.statusDot(state, dot, 5))));
   }
 
-  machineRows(names, t) {
+  machineRows(names, savedWorkspaces, allSpaces, allPanes, removedIds, t) {
     const cols = (find(layout(), "sidebar")?.size?.px ?? 268) >= 380 ? 3 : 2;
     const rows = [];
     for (let i = 0; i < names.length; i += cols) {
       const cells = names.slice(i, i + cols)
-        .map((m) => this.button(m, (m ?? null) === (this.picked ?? null), t));
+        .map((m) => this.button(m, (m ?? null) === (this.picked ?? null), savedWorkspaces, allSpaces, allPanes, removedIds, t));
       while (cells.length < cols) cells.push(div().flex_1().min_w(0));
       rows.push(h_flex().flex_none().gap(5).children(cells));
     }
@@ -283,7 +1177,8 @@ export default class ArcSidebar extends View {
   }
 
   folder(group, open, t) {
-    const on = group.spaces.some((space) => space.active);
+    const scope = wsScopeKey(group.machine, group.key);
+    const on = group.spaces.some((space) => space.active) || shared(SELECTED_WS_KEY) === scope;
     const status = worst(group.entries.map((entry) => entry.pane.status).filter(Boolean));
     const space = this.primarySpace(group);
     const id = uid(group.key);
@@ -302,16 +1197,24 @@ export default class ArcSidebar extends View {
       .when(!on, (el) => el.hover((s) => s.bg(t.hover).text_color(t.foreground)))
       .when(Boolean(group.path), (el) => el.tooltip(group.path))
       .on_mouse_down("right", () => {
-        if (!space) return;
         openOverlay({
-          mod: "menu",
+          mod: "arc-sidebar",
           kind: "popup",
-          width: 200,
-          height: 260,
-          props: { tab: "space", target: { id: space.id } },
+          width: 210,
+          height: 280,
+          props: {
+            mode: "space-menu",
+            workspaceKey: group.key,
+            machine: group.machine ?? null,
+            path: group.path,
+            label: group.label,
+            customName: group.customName || "",
+            spaceId: space?.id ?? null,
+            spaceIds: group.spaces.map((s) => s.id),
+          },
         });
       })
-      .on_click(() => this.openGroup(group))
+      .on_click((_e, cx) => this.openGroup(group, cx))
       .child(div().id(`arc-fold-${id}`).size(16).flex_none().flex().items_center().justify_center()
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => { cx.stop_propagation(); this.toggle(`f:${group.key}`, cx); })
@@ -320,6 +1223,7 @@ export default class ArcSidebar extends View {
       .child(div().flex_1().min_w(0).truncate().child(group.label))
       .when(Boolean(status), (el) => el.child(div().size(6).rounded(3).flex_none().bg(t[status] ?? t.unknown)))
       .child(div().id(`arc-add-${id}`).size(18).flex_none().flex().items_center().justify_center().rounded(4).text_color(t.dim)
+        .tooltip(`New terminal in ${group.label}`)
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => { cx.stop_propagation(); this.addTerminal(group); })
@@ -357,9 +1261,17 @@ export default class ArcSidebar extends View {
   }
 
   render() {
-    this.followFocus();
+    if (this.mode === "folder-picker") return this.renderFolderPicker();
+    if (this.mode === "space-menu") return this.renderSpaceMenu();
+    if (this.mode === "rename-space") return this.renderRenameSpace();
+
+    const allSpaces = spaces();
+    const allPanes = panes();
+    const { workspaces: savedWorkspaces, removed: removedIds } = syncWorkspacesFromLive(allSpaces, allPanes);
+
+    this.followFocus(allSpaces, allPanes);
     const t = theme();
-    const names = this.machineNames();
+    const names = this.machineNames(savedWorkspaces);
     if (!names.some((m) => (m ?? null) === (this.picked ?? null))) this.picked = null;
     const collapsed = narrow();
 
@@ -368,7 +1280,7 @@ export default class ArcSidebar extends View {
         names.map((m) => {
           const on = (m ?? null) === (this.picked ?? null);
           const remote = m != null;
-          const { state, sub, dot } = this.machineMeta(m, t);
+          const { state, sub, dot } = this.machineMeta(m, savedWorkspaces, allSpaces, allPanes, removedIds, t);
           return div().id(`arc-rail-${eid(m)}`).size(32).flex_none().relative().flex().items_center().justify_center()
             .rounded(9)
             .cursor_pointer()
@@ -385,16 +1297,16 @@ export default class ArcSidebar extends View {
       );
     }
 
-    const mine = spaces().filter((s) => (s.machine ?? null) === (this.picked ?? null));
+    const mine = allSpaces.filter((s) => (s.machine ?? null) === (this.picked ?? null));
     const layoutState = machines().find((m) => (m.name ?? null) === (this.picked ?? null))?.layout;
-    const groups = groupsOf(mine, panes());
+    const groups = groupsOf(this.picked, savedWorkspaces, mine, allPanes, removedIds);
     const rows = [];
     for (const group of groups) {
       const open = !this.folded.has(`f:${group.key}`);
       rows.push(this.folder(group, open, t));
       if (open) for (const entry of group.entries) rows.push(this.terminal(entry.space, entry.pane, t));
     }
-    if (!mine.length) {
+    if (!groups.length) {
       if (layoutState === "loading" || layoutState === "unavailable") {
         const note = layoutState === "loading" ? "Loading…" : "Unavailable";
         rows.push(div().id("arc-empty").h(28).px(8).flex_none().text_size(12).text_color(t.dim).child(note));
@@ -402,21 +1314,21 @@ export default class ArcSidebar extends View {
         rows.push(h_flex().id("arc-empty-new").h(28).px(8).flex_none().gap(7).items_center().rounded(7)
           .text_size(12).text_color(t.dim).cursor_pointer()
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .on_click(() => run("space.new", { machine: this.picked ?? "" }))
-          .child(svg("mods/workspace-chrome/plus.svg").size(12))
-          .child("New terminal"));
+          .on_click(() => this.openNewWorkspace(this.picked))
+          .child(svg("mods/workspace-chrome/folder-plus.svg").size(12))
+          .child("New workspace"));
       }
     }
 
     return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
-      .child(v_flex().flex_none().px(8).pt(10).gap(5).pb(8).children(this.machineRows(names, t)))
+      .child(v_flex().flex_none().px(8).pt(10).gap(5).pb(8).children(this.machineRows(names, savedWorkspaces, allSpaces, allPanes, removedIds, t)))
       .child(div().flex_none().h(1).mx(12).bg(t.border))
       .child(h_flex().flex_none().px(12).pt(7).pb(4).items_center().justify_between()
         .child(div().text_size(10).font_semibold().text_color(t.dim).child("SPACES"))
         .child(div().id("arc-new-space").size(22).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim)
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .tooltip(`New space on ${this.picked ?? "This PC"}`)
-          .on_click(() => run("space.new", { machine: this.picked ?? "" }))
+          .tooltip(`Add workspace on ${this.picked ?? "This PC"}`)
+          .on_click(() => this.openNewWorkspace(this.picked))
           .child(svg("mods/workspace-chrome/folder-plus.svg").size(13))))
       .child(v_flex().flex_1().min_h(0).px(8).pt(2).pb(10).gap(1).overflow_y_scrollbar().mode("always").children(rows));
   }

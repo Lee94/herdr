@@ -193,5 +193,252 @@ console.log("Running herdr-tailscale test suite...");
   console.log("✓ Persistent config, per-service SSH mode (TS-SSH default), & password auth validated");
 }
 
+// 5. Validate arc-sidebar workspace & terminal separation
+{
+  const modSource = fs.readFileSync(path.join(rootDir, "mods/arc-sidebar/main.js"), "utf8");
+
+  // Mock runtime state for herdr + gpui
+  const sharedStore = new Map();
+  const localStore = new Map();
+  let mockSpaces = [];
+  let mockPanes = [];
+  let mockMachines = [];
+  let mockFocused = {};
+  let currentProps = {};
+  const runCalls = [];
+  const overlayCalls = [];
+  const closedOverlays = [];
+
+  function makeElement(tag) {
+    let proxy;
+    const el = {
+      _tag: tag,
+      _id: null,
+      _children: [],
+      _handlers: {},
+      id(v) { el._id = v; return proxy; },
+      child(c) { if (c != null) el._children.push(c); return proxy; },
+      children(list) { if (Array.isArray(list)) el._children.push(...list.filter(Boolean)); return proxy; },
+      when(cond, fn) { if (cond) fn(proxy); return proxy; },
+      on_click(fn) { el._handlers.click = fn; return proxy; },
+      on_mouse_down(btn, fn) { el._handlers[`mousedown:${btn}`] = fn; return proxy; },
+      on_key_down(fn) { el._handlers.keydown = fn; return proxy; },
+      hover(fn) { fn(proxy); return proxy; },
+    };
+    proxy = new Proxy(el, {
+      get(target, prop) {
+        if (prop in target) return target[prop];
+        return () => proxy;
+      }
+    });
+    return proxy;
+  }
+
+  function findById(root, targetId) {
+    if (!root || typeof root !== "object") return null;
+    if (root._id === targetId) return root;
+    for (const child of root._children ?? []) {
+      const found = findById(child, targetId);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  function collectText(root) {
+    if (root == null) return "";
+    if (typeof root === "string" || typeof root === "number") return String(root);
+    return (root._children ?? []).map(collectText).join(" ");
+  }
+
+  class MockInputState {
+    static new(opts = {}) { return new MockInputState(opts); }
+    constructor(opts = {}) {
+      this._val = opts.value ?? "";
+      this._listeners = {};
+    }
+    value() { return this._val; }
+    set_value(v, cx) {
+      this._val = v;
+      if (this._listeners.change) this._listeners.change({}, cx);
+    }
+    set_selected_range() {}
+    on(ev, fn) { this._listeners[ev] = fn; }
+    focus() {}
+  }
+
+  const herdrMock = {
+    spaces: () => mockSpaces,
+    machines: () => mockMachines,
+    panes: () => mockPanes,
+    focused: () => mockFocused,
+    run: (action, args) => { runCalls.push({ action, args }); },
+    openOverlay: (spec) => { overlayCalls.push(spec); },
+    closeOverlay: (id) => { closedOverlays.push(id); },
+    props: () => currentProps,
+    exec: async (cmd, args, opts) => {
+      if (cmd === "sh") {
+        return { code: 0, stdout: "alpha/\nbeta/\n.hidden/\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    home: () => "/home/developer",
+    pickFolder: async () => "/home/developer/picked-project",
+    window: { subscribe: () => () => {} },
+    theme: () => new Proxy({}, { get: () => "#ffffff" }),
+    shared: (k) => sharedStore.get(k),
+    setShared: (k, v) => { sharedStore.set(k, v); },
+    layout: () => ({ id: "sidebar", size: { px: 268 } }),
+  };
+
+  globalThis.localStorage = {
+    getItem: (k) => localStore.get(k) ?? null,
+    setItem: (k, v) => { localStore.set(k, String(v)); },
+  };
+
+  // Transform ESM imports/exports in mods/arc-sidebar/main.js to run in a Function
+  const transformed = modSource
+    .replace(/import\s*\{[^}]+\}\s*from\s*"gpui-kit";/, "const { View, div, svg, image } = __gpuiKit;")
+    .replace(/import\s*\{[^}]+\}\s*from\s*"gpui-base";/, "const { v_flex, h_flex, InputState, Input, Scrollbar } = __gpuiBase;")
+    .replace(/import\s*\{[\s\S]*?\}\s*from\s*"herdr";/, "const { spaces, machines, panes, focused, run, openOverlay, closeOverlay, props, exec, home, pickFolder, window, theme, shared, setShared, layout } = __herdr;")
+    .replace(/export\s+default\s+class\s+ArcSidebar\s+extends\s+View/, "class ArcSidebar extends View") + "\nreturn ArcSidebar;";
+
+  const gpuiKitMock = {
+    View: class {
+      constructor(cx) {
+        if (typeof this.init === "function") this.init(currentProps, cx);
+      }
+    },
+    div: () => makeElement("div"),
+    svg: () => makeElement("svg"),
+    image: () => makeElement("image"),
+  };
+  const gpuiBaseMock = {
+    v_flex: () => makeElement("v_flex"),
+    h_flex: () => makeElement("h_flex"),
+    InputState: MockInputState,
+    Input: { new: () => makeElement("input") },
+    Scrollbar: { vertical: () => makeElement("scrollbar") },
+  };
+
+  const fn = new Function("__gpuiKit", "__gpuiBase", "__herdr", transformed);
+  const RegisteredView = fn(gpuiKitMock, gpuiBaseMock, herdrMock);
+  assert.ok(RegisteredView, "ArcSidebar View must be defined");
+
+  const mockCx = {
+    notify() {},
+    stop_propagation() {},
+    focus_handle: () => ({ focus() {} }),
+    timer: { after: () => {} },
+    spawn: (cb) => { cb(mockCx); },
+  };
+
+  // Test 5a: Clicking "#arc-new-space" opens folder-picker dialog without creating a terminal
+  currentProps = {};
+  const sidebar = new RegisteredView(mockCx);
+  let tree = sidebar.render();
+  const newSpaceBtn = findById(tree, "arc-new-space");
+  assert.ok(newSpaceBtn, "#arc-new-space button should exist");
+  newSpaceBtn._handlers.click({}, mockCx);
+  assert.equal(runCalls.length, 0, "Clicking new workspace button must NOT run space.new or tab.new");
+  assert.equal(overlayCalls.length, 1, "Clicking new workspace button must open folder-picker overlay");
+  assert.equal(overlayCalls[0].props.mode, "folder-picker");
+
+  // Test 5b: Confirming folder-picker creates a persistent workspace with 0 terminals
+  currentProps = { mode: "folder-picker", machine: null, overlay: "ov-1" };
+  const pickerView = new RegisteredView(mockCx);
+  pickerView.pathInput.set_value("/home/developer/my-workspace", mockCx);
+  pickerView.nameInput.set_value("My Custom WS", mockCx);
+  const pickerTree = pickerView.render();
+  const confirmBtn = findById(pickerTree, "fp-confirm");
+  assert.ok(confirmBtn, "#fp-confirm button should exist in folder picker");
+  confirmBtn._handlers.click({}, mockCx);
+
+  assert.equal(runCalls.length, 0, "Confirming workspace in picker must NOT launch a terminal");
+  const savedWs = sharedStore.get("arc.workspaces");
+  assert.equal(savedWs.length, 1, "Workspace should be saved in shared('arc.workspaces')");
+  assert.equal(savedWs[0].path, "/home/developer/my-workspace");
+  assert.equal(savedWs[0].name, "My Custom WS");
+
+  // Test 5c: Empty workspace renders in sidebar even with 0 live spaces/terminals
+  currentProps = {};
+  tree = sidebar.render();
+  const sidebarText = collectText(tree);
+  assert.ok(sidebarText.includes("My Custom WS"), "Sidebar should display saved workspace with 0 terminals");
+
+  // Test 5d: Clicking '+' on empty workspace spawns a terminal via space.new
+  // Find the add terminal button on the workspace row
+  const findAddBtn = (node) => {
+    if (!node || typeof node !== "object") return null;
+    if (typeof node._id === "string" && node._id.startsWith("arc-add-")) return node;
+    for (const c of node._children ?? []) {
+      const r = findAddBtn(c);
+      if (r) return r;
+    }
+    return null;
+  };
+  const addTermBtn = findAddBtn(tree);
+  assert.ok(addTermBtn, "Workspace row must have a '+' add terminal button");
+  addTermBtn._handlers.click({}, mockCx);
+  assert.equal(runCalls.length, 1, "Clicking '+' on empty workspace should invoke run()");
+  assert.equal(runCalls[0].action, "space.new");
+  assert.equal(runCalls[0].args.folder, "/home/developer/my-workspace");
+
+  // Test 5e: Terminal cd into subdirectory stays grouped under workspace's space.folder
+  mockSpaces = [
+    { id: "sp-1", machine: null, folder: "/home/developer/my-workspace", name: "my-workspace", active: true }
+  ];
+  mockPanes = [
+    {
+      space: "sp-1",
+      tab: "tab-1",
+      pane: "pane-1",
+      terminal: "term-1",
+      mod: "terminal",
+      cwd: "/home/developer/my-workspace/src/deep/subdir",
+      title: "zsh"
+    }
+  ];
+  tree = sidebar.render();
+  const countFolders = (node) => {
+    if (!node || typeof node !== "object") return 0;
+    let count = typeof node._id === "string" && node._id.startsWith("arc-f-") ? 1 : 0;
+    for (const c of node._children ?? []) count += countFolders(c);
+    return count;
+  };
+  assert.equal(
+    countFolders(tree),
+    1,
+    "Terminal cd into a subdirectory must NOT split out a second workspace folder"
+  );
+
+  // Test 5f: Closing all terminals keeps the workspace in the sidebar
+  mockSpaces = [];
+  mockPanes = [];
+  tree = sidebar.render();
+  assert.equal(
+    countFolders(tree),
+    1,
+    "Workspace must remain in the sidebar after all its terminals are closed"
+  );
+
+  // Test 5g: Removing workspace via space-menu deletes it from persistent storage
+  currentProps = {
+    mode: "space-menu",
+    overlay: "ov-menu",
+    workspaceKey: "/home/developer/my-workspace",
+    machine: null,
+    path: "/home/developer/my-workspace",
+    label: "My Custom WS",
+    spaceId: null,
+    spaceIds: [],
+  };
+  const menuView = new RegisteredView(mockCx);
+  menuView.runSpaceMenuItem("remove-workspace");
+  assert.equal(sharedStore.get("arc.workspaces").length, 0, "Workspace should be removed from storage");
+
+  console.log("✓ arc-sidebar workspace & terminal separation validated");
+}
+
 fs.rmSync(tempDir, { recursive: true, force: true });
 console.log("All tests passed!");
+
