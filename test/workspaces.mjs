@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { agentArguments, createWorkspaceClient, workspaceForSpace, workspaceContainsPath } from "../mods/arc-sidebar/workspaces.js";
+import { agentArguments, createGitClient, createWorkspaceClient, workspaceForSpace, workspaceContainsPath } from "../mods/arc-sidebar/workspaces.js";
 import { workspaceBackend } from "../mods/arc-sidebar/workspace-backend.js";
 
 const execute = promisify(execFile);
@@ -20,6 +20,7 @@ const exec = async (command, args, options = {}) => {
   }
 };
 const operate = createWorkspaceClient(exec);
+const gitClient = createGitClient(exec, temp);
 const git = async (folder, ...args) => {
   const result = await exec("git", ["-C", folder, ...args]);
   assert.equal(result.code, 0, result.stderr);
@@ -149,6 +150,34 @@ try {
   await operate("cleanup", existing);
   console.log("Batch worktrees: branch validation, isolated contents, existing branches and dirty-worktree protection passed.");
 
+  const solo = path.join(temp, "solo source");
+  fs.mkdirSync(solo);
+  await git(solo, "init", "-b", "main");
+  fs.writeFileSync(path.join(solo, "file.txt"), "base\n");
+  await git(solo, "add", "file.txt");
+  await git(solo, "commit", "-m", "base");
+  const baseCommit = await git(solo, "rev-parse", "HEAD");
+  await git(solo, "update-ref", "refs/remotes/origin/main", baseCommit);
+  await git(solo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+  await git(solo, "checkout", "-b", "feature");
+  await git(solo, "config", "branch.feature.remote", "origin");
+  await git(solo, "config", "branch.feature.merge", "refs/heads/main");
+  fs.writeFileSync(path.join(solo, "file.txt"), "feature\n");
+  await git(solo, "commit", "-am", "feature work");
+  const featureCommit = await git(solo, "rev-parse", "HEAD");
+
+  const inspected = await gitClient.inspectRepo(solo, null);
+  assert.equal(inspected.current, "feature");
+  assert.equal(inspected.defaultBase, "origin/main");
+  assert.ok(inspected.refs.some((ref) => ref.name === "origin/main" && ref.kind === "remote"));
+
+  const fromRemote = await gitClient.createWorktree({ folder: solo, branch: "task-from-remote", on: null });
+  assert.equal(await git(fromRemote.path, "branch", "--show-current"), "task-from-remote");
+  assert.equal(await git(fromRemote.path, "rev-parse", "HEAD"), baseCommit);
+  const fromManual = await gitClient.createWorktree({ folder: solo, branch: "task-from-feature", base: "feature", on: null });
+  assert.equal(await git(fromManual.path, "rev-parse", "HEAD"), featureCommit);
+  console.log("Git worktree defaults: current-branch remote base and manual base selection passed.");
+
   let partial = await prepare({ mode: "worktree", branch: "partial-task" });
   const occupied = partial.projects[0].path;
   fs.mkdirSync(occupied);
@@ -198,6 +227,14 @@ try {
   assert.equal(fs.existsSync(cleanupFailure.rootPath), false);
   console.log("Failed final directory removal retains metadata and can finish on retry.");
 
+  for (const repo of [frontend, backend]) {
+    const head = await git(repo, "rev-parse", "HEAD");
+    await git(repo, "update-ref", "refs/remotes/origin/main", head);
+    await git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+    await git(repo, "config", "branch.main.remote", "origin");
+    await git(repo, "config", "branch.main.merge", "refs/heads/main");
+  }
+
   const uiSource = fs.readFileSync(new URL("../mods/arc-sidebar/multi-workspace.js", import.meta.url), "utf8")
     .replace(/^import .*;$/gm, "")
     .replace("export class MultiWorkspace", "class MultiWorkspace");
@@ -236,7 +273,7 @@ try {
     exec, knownAgents: async () => [{ name: "Claude Code", run: ["claude"], installed: true }],
     pickFolder: async () => frontend, run: (action, args) => calls.push({ action, args }),
     closeOverlay: (id) => calls.push({ action: "close", id }), theme: () => ({}),
-    agentArguments, createWorkspaceClient,
+    agentArguments, createGitClient, createWorkspaceClient,
   };
   const MultiWorkspace = new Function(...Object.keys(bindings), `${uiSource}\nreturn MultiWorkspace;`)(...Object.values(bindings));
   let savedWorkspace;
@@ -293,6 +330,9 @@ try {
   activeTerminals = false;
   find(restoredUi.render(), "multi-clone").handlers.click();
   assert.equal(restoredUi.mode, "worktree");
+  await drain();
+  assert.equal(restoredUi.rows[0].base.value(), "origin/main");
+  assert.equal(restoredUi.rows[1].base.value(), "origin/main");
   restoredUi.name.set_value("UI worktree task");
   restoredUi.storage.set_value(storagePath);
   restoredUi.branch.set_value("ui-task");

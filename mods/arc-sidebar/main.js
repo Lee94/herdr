@@ -24,7 +24,7 @@ import {
   nextCommand,
 } from "herdr";
 import { MultiWorkspace } from "./multi-workspace.js";
-import { workspaceForSpace, workspaceContainsPath } from "./workspaces.js";
+import { createGitClient, workspaceForSpace, workspaceContainsPath } from "./workspaces.js";
 
 const WORKSPACES_KEY = "arc.workspaces";
 const REMOVED_SPACES_KEY = "arc.removedSpaces";
@@ -561,6 +561,20 @@ export default class ArcSidebar extends View {
     this.nameInput.on("focus", (_e, cx) => { this.nameFocused = true; cx.notify(); });
     this.nameInput.on("blur", (_e, cx) => { this.nameFocused = false; cx.notify(); });
 
+    this.worktreeMode = false;
+    this.creating = false;
+    this.gitClient = createGitClient(exec, this.pickerMachine ? "" : (home() || ""));
+    this.gitInfo = null;
+    this.gitFolder = "";
+    this.gitDefaultBase = "";
+    this.gitError = "";
+    this.gitLoading = false;
+    this.baseOpen = false;
+    this.wtBranch = InputState.new({ value: "", placeholder: "新分支名" });
+    this.wtBranch.on("change", (_e, cx) => cx.notify());
+    this.wtBase = InputState.new({ value: "", placeholder: "基准分支" });
+    this.wtBase.on("change", (_e, cx) => cx.notify());
+
     this.handle = cx.focus_handle();
     this.pathInput.focus();
     cx.timer.after(400, () => this.pathInput.focus());
@@ -584,6 +598,7 @@ export default class ArcSidebar extends View {
           if (ah !== bh) return ah ? 1 : -1;
           return a.localeCompare(b);
         });
+        if (this.worktreeMode) await this.loadPickerGit(cx);
       } catch (e) {
         this.dirError = String(e?.message ?? e);
       } finally {
@@ -591,6 +606,100 @@ export default class ArcSidebar extends View {
         cx.notify();
       }
     });
+  }
+
+  async loadPickerGit(cx, folder = this.currentDir) {
+    const target = String(folder ?? "").trim();
+    if (!target || target === "~") {
+      this.gitInfo = null;
+      this.gitDefaultBase = "";
+      this.gitError = "";
+      this.gitLoading = false;
+      cx.notify();
+      return;
+    }
+    this.gitLoading = true;
+    this.gitError = "";
+    cx.notify();
+    try {
+      const info = await this.gitClient.inspectRepo(target, this.pickerMachine);
+      if (target !== this.currentDir) return;
+      this.gitFolder = target;
+      this.gitInfo = info;
+      const previousDefault = this.gitDefaultBase;
+      this.gitDefaultBase = info?.defaultBase ?? "";
+      if (info) {
+        const currentBase = this.wtBase.value().trim();
+        if (!currentBase || currentBase === previousDefault) {
+          this.wtBase.set_value(info.defaultBase);
+          this.wtBase.set_selected_range({ start: 0, end: info.defaultBase.length });
+        }
+      } else {
+        this.wtBase.set_value("");
+      }
+    } catch (error) {
+      if (target === this.currentDir) {
+        this.gitFolder = target;
+        this.gitInfo = null;
+        this.gitDefaultBase = "";
+        this.gitError = String(error?.message ?? error);
+      }
+    } finally {
+      if (target === this.currentDir) {
+        this.gitLoading = false;
+        cx.notify();
+      }
+    }
+  }
+
+  setWorktreeMode(on, cx) {
+    if (this.worktreeMode === on) return;
+    this.worktreeMode = on;
+    this.baseOpen = false;
+    this.gitError = "";
+    if (on) {
+      this.wtBranch.set_value("");
+      this.wtBase.set_value("");
+      cx.spawn(async () => this.loadPickerGit(cx));
+    }
+    cx.notify();
+  }
+
+  filteredBaseRefs() {
+    const refs = this.gitInfo?.refs ?? [];
+    const query = this.wtBase.value().trim().toLowerCase();
+    const filtered = query ? refs.filter((ref) => ref.name.toLowerCase().includes(query)) : refs;
+    return filtered.slice(0, 20);
+  }
+
+  pickBaseRef(ref, cx) {
+    this.wtBase.set_value(ref.name);
+    this.baseOpen = false;
+    cx.notify();
+  }
+
+  async createWorktreeWorkspace(folder, cx) {
+    if (this.creating) return;
+    this.creating = true;
+    this.dirError = "";
+    cx.notify();
+    try {
+      let info = this.gitInfo;
+      if (!info || this.gitFolder !== folder) info = await this.gitClient.inspectRepo(folder, this.pickerMachine);
+      const worktree = await this.gitClient.createWorktree({
+        folder,
+        branch: this.wtBranch.value(),
+        base: this.wtBase.value().trim() || info?.defaultBase || "",
+        on: this.pickerMachine,
+      });
+      addOrUpdateWorkspace(this.pickerMachine, worktree.path, this.nameText.trim());
+      closeOverlay(props()?.overlay);
+    } catch (error) {
+      this.dirError = String(error?.message ?? error);
+    } finally {
+      this.creating = false;
+      cx.notify();
+    }
   }
 
   pickNativeFolder(cx) {
@@ -607,9 +716,13 @@ export default class ArcSidebar extends View {
     });
   }
 
-  confirmPicker(folderPath, _cx) {
+  confirmPicker(folderPath, cx) {
     const clean = String(folderPath ?? "").trim();
-    if (!clean) return;
+    if (!clean || this.creating) return;
+    if (this.worktreeMode) {
+      cx.spawn(async () => this.createWorktreeWorkspace(clean, cx));
+      return;
+    }
     addOrUpdateWorkspace(this.pickerMachine, clean, this.nameText.trim());
     closeOverlay(props()?.overlay);
   }
@@ -636,6 +749,20 @@ export default class ArcSidebar extends View {
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_click(onClick)
         .child(label);
+
+    const baseRefs = this.filteredBaseRefs();
+    const fieldInput = (state) =>
+      Input.new(state)
+        .w_full()
+        .h(30)
+        .px(10)
+        .items_center()
+        .rounded(7)
+        .border_1()
+        .border_color(t.input)
+        .bg(t.background)
+        .text_size(12.5)
+        .text_color(t.foreground);
 
     return v_flex()
       .id("arc-folder-picker")
@@ -715,6 +842,90 @@ export default class ArcSidebar extends View {
               this.showHidden,
             ),
           ),
+      )
+      .child(
+        h_flex()
+          .gap(6)
+          .items_center()
+          .child(smallBtn("fp-mode-folder", "原目录", (_e, cx) => this.setWorktreeMode(false, cx), !this.worktreeMode))
+          .child(smallBtn("fp-mode-worktree", "创建 worktree", (_e, cx) => this.setWorktreeMode(true, cx), this.worktreeMode))
+          .when(this.worktreeMode, (el) =>
+            el.child(div().flex_1())
+              .child(div().text_size(11).text_color(t.dim).child("在 ~/.herdr/worktrees 下创建")),
+          ),
+      )
+      .when(this.worktreeMode, (el) =>
+        el.child(
+          v_flex()
+            .gap(8)
+            .child(
+              h_flex()
+                .gap(6)
+                .child(h_flex().flex_1().child(fieldInput(this.wtBranch)))
+                .child(
+                  h_flex()
+                    .w(230)
+                    .child(fieldInput(this.wtBase))
+                    .child(
+                      smallBtn("fp-base-toggle", this.baseOpen ? "收起" : "选择分支", (_e, cx) => {
+                        this.baseOpen = !this.baseOpen;
+                        cx.notify();
+                      }, this.baseOpen),
+                    ),
+                ),
+            )
+            .when(this.baseOpen, (el2) =>
+              el2.child(
+                v_flex()
+                  .gap(1)
+                  .max_h(160)
+                  .overflow_y_scroll()
+                  .rounded(7)
+                  .border_1()
+                  .border_color(t.border)
+                  .bg(t.raised)
+                  .p(4)
+                  .when(baseRefs.length === 0, (el3) =>
+                    el3.child(div().px(8).py(6).text_size(11.5).text_color(t.muted).child("没有可选分支")),
+                  )
+                  .children(
+                    baseRefs.map((ref, index) =>
+                      h_flex()
+                        .id(`fp-base-${index}`)
+                        .h(28)
+                        .px(8)
+                        .gap(8)
+                        .items_center()
+                        .rounded(6)
+                        .cursor_pointer()
+                        .hover((s) => s.bg(t.hover))
+                        .on_click((_e, cx) => this.pickBaseRef(ref, cx))
+                        .child(div().text_size(11.5).text_color(t.foreground).child(ref.name))
+                        .child(div().flex_1())
+                        .child(
+                          div()
+                            .text_size(10.5)
+                            .text_color(t.dim)
+                            .child(ref.name === this.gitInfo?.defaultBase ? "默认" : ref.kind === "remote" ? "远端" : "本地"),
+                        ),
+                    ),
+                  ),
+              ),
+            )
+            .when(this.gitLoading, (el2) => el2.child(div().text_size(11).text_color(t.muted).child("正在读取 Git 分支…")))
+            .when(Boolean(this.gitError), (el2) => el2.child(div().text_size(11).text_color(t.blocked).child(this.gitError)))
+            .when(!this.gitLoading && !this.gitError && this.gitInfo === null, (el2) =>
+              el2.child(div().text_size(11).text_color(t.blocked).child("当前目录不是 Git 仓库，无法创建 worktree。")),
+            )
+            .when(Boolean(this.gitInfo), (el2) =>
+              el2.child(
+                div()
+                  .text_size(11)
+                  .text_color(t.dim)
+                  .child(`当前分支 ${this.gitInfo.current ?? "detached"} · 默认基准 ${this.gitInfo.defaultBase}`),
+              ),
+            ),
+        ),
       )
       .when(Boolean(this.dirError), (el) =>
         el.child(div().px(4).text_size(12).text_color(t.blocked).child(this.dirError)),
