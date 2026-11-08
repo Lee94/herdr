@@ -21,7 +21,6 @@ const TS_KEY = "tailscale.config";
 
 const DEFAULT_CFG = {
   sshMode: "ssh", // fallback when a peer does not advertise Tailscale SSH ("ssh" | "tailscale-ssh")
-  openPlace: "tab", // "tab" | "right" | "down" | "space"
   onlineOnly: false,
   hostUsers: {}, // { [peerKey]: "ubuntu" }
   hostPasswords: {}, // { [peerKey]: "secret" }
@@ -159,10 +158,6 @@ function parseStatusJson(raw) {
     peers,
     onlineCount: peers.filter((p) => p.online).length,
   };
-}
-
-function placeLabel(place) {
-  return { tab: "新标签", right: "向右分屏", down: "向下分屏", space: "新空间" }[place] || place;
 }
 
 function backendLabel(state) {
@@ -468,7 +463,6 @@ export class TailscaleController {
 
   connectTarget(target, title, cx, options = {}) {
     const cfg = readTsConfig();
-    const place = options.placeOverride || cfg.openPlace || "tab";
     const mode = options.mode || cfg.sshMode || "ssh";
     const password = options.password ?? "";
     const keyHint = options.peerKey || target;
@@ -483,18 +477,12 @@ export class TailscaleController {
 
       const beforeAddrs = new Set((terminals() || []).map((t) => t.address));
 
-      if (place === "space") {
-        run("space.new", { name: `ts:${title}`, argv });
-      } else if (place === "right" || place === "down") {
-        run("pane.split", { direction: place, argv });
-      } else {
-        run("tab.new", { name: `ts:${title}`, argv });
-      }
+      run("tab.new", { name: `ts:${title}`, argv });
 
       const cmdDisplay = mode === "tailscale-ssh" ? `tailscale ssh ${target}` : `ssh ${target}`;
       notify({
         title: `正在连接 ${title}`,
-        body: `${cmdDisplay}${password ? "（使用密码）" : ""}（${placeLabel(place)}）`,
+        body: `${cmdDisplay}${password ? "（使用密码）" : ""}`,
         level: "info",
       });
 
@@ -1051,32 +1039,11 @@ export class TailscaleController {
             ),
           )
           .child(
-            pref(
-              "位置",
-              this.segmented(
-                t,
-                "ts-place",
-                [
-                  ["tab", "标签"],
-                  ["right", "向右"],
-                  ["down", "向下"],
-                  ["space", "新空间"],
-                ],
-                cfg.openPlace,
-                (val, cx) => {
-                  writeTsConfig({ openPlace: val });
-                  cx.notify();
-                },
-                true,
-              ),
-            ),
-          )
-          .child(
             div()
               .pt(8)
               .text_size(12)
               .text_color(t.dim)
-              .child("已开启 Tailscale SSH 的主机默认用它。点一行展开账号，点「连接」按这个位置打开终端。"),
+              .child("已开启 Tailscale SSH 的主机默认用它。点一行展开账号，点「连接」在新标签页打开终端。"),
           ),
       )
       .child(
