@@ -5,7 +5,7 @@ import os from "node:os";
 import { fileURLToPath } from "node:url";
 import * as forwarding from "../mods/port-forward/forward.js";
 import { patchPortForwardSettings } from "../mods/tailscale/settings-patch.js";
-import { workspaceForSpace, workspaceContainsPath } from "../mods/arc-sidebar/workspaces.js";
+import { createGitClient, workspaceForSpace, workspaceContainsPath } from "../mods/arc-sidebar/workspaces.js";
 import {
   parseTailscaleStatusJson,
   formatSshTarget,
@@ -302,7 +302,7 @@ console.log("Running herdr-tailscale test suite...");
   // Transform ESM imports/exports in mods/arc-sidebar/main.js to run in a Function
   const transformed = modSource
     .replace(/import\s*\{[^}]+\}\s*from\s*"\.\/multi-workspace.js";/, "const MultiWorkspace = class {}; ")
-    .replace(/import\s*\{[^}]+\}\s*from\s*"\.\/workspaces.js";/, "const { workspaceForSpace, workspaceContainsPath } = __workspaceTools;")
+    .replace(/import\s*\{[^}]+\}\s*from\s*"\.\/workspaces.js";/, "const { createGitClient, workspaceForSpace, workspaceContainsPath } = __workspaceTools;")
     .replace(/import\s*\{[^}]+\}\s*from\s*"gpui-kit";/, "const { View, div, svg, image } = __gpuiKit;")
     .replace(/import\s*\{[^}]+\}\s*from\s*"gpui-base";/, "const { v_flex, h_flex, InputState, Input, Scrollbar } = __gpuiBase;")
     .replace(/import\s*\{[\s\S]*?\}\s*from\s*"herdr";/, "const { spaces, machines, panes, focused, run, openOverlay, closeOverlay, props, exec, home, pickFolder, window, theme, shared, setShared, layout } = __herdr;")
@@ -327,7 +327,7 @@ console.log("Running herdr-tailscale test suite...");
   };
 
   const fn = new Function("__gpuiKit", "__gpuiBase", "__herdr", "__workspaceTools", transformed);
-  const RegisteredView = fn(gpuiKitMock, gpuiBaseMock, herdrMock, { workspaceForSpace, workspaceContainsPath });
+  const RegisteredView = fn(gpuiKitMock, gpuiBaseMock, herdrMock, { createGitClient, workspaceForSpace, workspaceContainsPath });
   assert.ok(RegisteredView, "ArcSidebar View must be defined");
 
   const mockCx = {

@@ -1,9 +1,10 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState } from "gpui-base";
 import { exec, knownAgents, pickFolder, run, closeOverlay, theme } from "herdr";
-import { agentArguments, createWorkspaceClient } from "./workspaces.js";
+import { agentArguments, createGitClient, createWorkspaceClient } from "./workspaces.js";
 
 const operate = createWorkspaceClient(exec);
+const gitClient = createGitClient(exec);
 
 export class MultiWorkspace {
   constructor(p, cx, store) {
@@ -54,9 +55,14 @@ export class MultiWorkspace {
       source: this.input(source, "项目路径"),
       alias: this.input(alias, "别名"),
       description: this.input(project.description ?? "", "用途（可选）"),
-      base: this.input(project.base ?? "", "基准，默认 HEAD"),
+      base: this.input(project.base ?? "", "基准，默认当前分支远端"),
       branch: this.input(project.branch ?? "", "分支，默认同上"),
       existing: Boolean(project.existingBranch),
+      repo: null,
+      repoError: "",
+      repoSource: "",
+      repoPromise: null,
+      baseOpen: false,
     };
     row.source.on("change", () => {
       if (!this.workspace && (!row.alias.value().trim() || row.alias.value() === row.generatedAlias)) {
@@ -67,6 +73,36 @@ export class MultiWorkspace {
     });
     this.rows.push(row);
     this.cx.notify();
+    if (!this.workspace && this.mode === "worktree" && row.source.value().trim()) this.cx.spawn(() => this.loadRowRepo(row));
+  }
+
+  loadRowRepo(row) {
+    const source = row.source.value().trim();
+    if (!source || this.workspace || this.mode !== "worktree") return Promise.resolve();
+    if (row.repoSource === source && row.repoPromise) return row.repoPromise;
+    row.repoSource = source;
+    row.repoError = "";
+    row.repoPromise = (async () => {
+      try {
+        const info = await gitClient.inspectRepo(source, this.p.machine);
+        if (row.source.value().trim() === source) {
+          row.repo = info;
+          if (info && !row.base.value().trim()) row.base.set_value(info.defaultBase);
+        }
+      } catch (error) {
+        if (row.source.value().trim() === source) {
+          row.repo = null;
+          row.repoError = String(error?.message ?? error);
+        }
+      } finally {
+        if (row.repoSource === source) {
+          row.repoSource = "";
+          row.repoPromise = null;
+        }
+        this.cx.notify();
+      }
+    })();
+    return row.repoPromise;
   }
 
   async perform(action) {
@@ -109,6 +145,7 @@ export class MultiWorkspace {
 
   create() {
     this.cx.spawn(() => this.perform(async () => {
+      await Promise.all(this.rows.map((row) => this.loadRowRepo(row)));
       const ws = await operate("prepare", {
         name: this.name.value(),
         description: this.description.value(),
@@ -228,6 +265,29 @@ export class MultiWorkspace {
       .bg(t.background).text_color(t.foreground).text_size(12).when(grow, (el) => el.flex_1().min_w(0));
   }
 
+  renderBasePicker(row) {
+    const t = theme();
+    const refs = row.repo?.refs ?? [];
+    const query = row.base.value().trim().toLowerCase();
+    const filtered = (query ? refs.filter((ref) => ref.name.toLowerCase().includes(query)) : refs).slice(0, 20);
+    return v_flex().gap(1).max_h(160).overflow_y_scroll().rounded(6).border_1().border_color(t.border).bg(t.raised).p(4)
+      .when(!row.repo, (el) => el.child(div().px(8).py(6).text_size(11.5).text_color(t.muted)
+        .child(row.repoError || (row.repoPromise ? "正在读取仓库分支…" : "未找到可用分支"))))
+      .when(Boolean(row.repo) && filtered.length === 0, (el) => el.child(div().px(8).py(6).text_size(11.5).text_color(t.muted).child("没有匹配的分支")))
+      .children(filtered.map((ref, index) =>
+        h_flex().id(`multi-base-${row.id}-${index}`).h(28).px(8).gap(8).items_center().rounded(6)
+          .cursor_pointer().hover((s) => s.bg(t.hover))
+          .on_click(() => {
+            row.base.set_value(ref.name);
+            row.baseOpen = false;
+            this.cx.notify();
+          })
+          .child(div().text_size(11.5).text_color(t.foreground).child(ref.name))
+          .child(div().flex_1())
+          .child(div().text_size(10.5).text_color(t.dim)
+            .child(ref.name === row.repo?.defaultBase ? "默认" : ref.kind === "remote" ? "远端" : "本地"))));
+  }
+
   renderRow(row, index) {
     const t = theme();
     const project = this.workspace?.projects[index];
@@ -248,6 +308,7 @@ export class MultiWorkspace {
             if (picked) {
               row.source.set_value(picked);
               if (!row.alias.value().trim()) row.alias.set_value(picked.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? "");
+              await this.loadRowRepo(row);
             }
           }));
         })))
@@ -269,11 +330,18 @@ export class MultiWorkspace {
       .when(!this.workspace && this.mode === "worktree" && this.showBranchOverrides, (el) => el
         .child(h_flex().gap(6).items_center()
           .child(this.field(row.base))
+          .child(this.button(`base-${row.id}`, row.baseOpen ? "收起分支" : "选择基准", () => {
+            row.baseOpen = !row.baseOpen;
+            if (row.baseOpen) this.cx.spawn(() => this.loadRowRepo(row));
+            this.cx.notify();
+          }, row.baseOpen))
           .child(this.field(row.branch))
           .child(this.button(`existing-${row.id}`, row.existing ? "已有分支" : "新建分支", () => {
             row.existing = !row.existing;
             this.cx.notify();
-          }, row.existing))));
+          }, row.existing)))
+        .when(row.baseOpen, (el2) => el2.child(this.renderBasePicker(row)))
+        .when(Boolean(row.repoError), (el2) => el2.child(div().text_size(11).text_color(t.blocked).child(row.repoError))));
   }
 
   render() {
@@ -296,7 +364,11 @@ export class MultiWorkspace {
       .when(!ws, (el) => el
         .child(h_flex().gap(6)
           .child(this.button("link", "链接目录", () => { this.mode = "link"; this.cx.notify(); }, this.mode === "link"))
-          .child(this.button("worktree", "工作树", () => { this.mode = "worktree"; this.cx.notify(); }, this.mode === "worktree")))
+          .child(this.button("worktree", "工作树", () => {
+            this.mode = "worktree";
+            for (const row of this.rows) this.cx.spawn(() => this.loadRowRepo(row));
+            this.cx.notify();
+          }, this.mode === "worktree")))
         .when(this.mode === "worktree", (line) => line.child(h_flex().gap(6).items_center()
           .child(this.field(this.branch))
           .child(this.button("branch-overrides", this.showBranchOverrides ? "收起分支" : "按项目设置分支", () => {
