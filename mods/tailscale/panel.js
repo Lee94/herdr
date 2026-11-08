@@ -74,14 +74,31 @@ async function runTailscaleCmd(args) {
     plat === "windows"
       ? ["C:\\Program Files\\Tailscale\\tailscale.exe", "tailscale.exe", "tailscale"]
       : plat === "macos"
-        ? ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "tailscale"]
+        ? [
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+            "/usr/local/bin/tailscale",
+            "/opt/homebrew/bin/tailscale",
+            "tailscale",
+          ]
         : ["tailscale"];
 
   let lastErr = null;
   for (const bin of bins) {
     try {
-      const r = await exec(bin, args);
-      return { ...r, bin };
+      let r;
+      if (plat === "windows") {
+        r = await exec(bin, args);
+      } else {
+        r = await exec("sh", ["-c", 'TERM="${TERM:-xterm-256color}" "$@"', "_", bin, ...args]);
+      }
+      if (r && r.code === 0) {
+        if (args.includes("--json") && (!r.stdout || !r.stdout.trim().startsWith("{"))) {
+          lastErr = (r.stderr || r.stdout || "Invalid JSON output").trim();
+          continue;
+        }
+        return { ...r, bin };
+      }
+      lastErr = (r?.stderr || r?.stdout || `Exit code ${r?.code}`).trim();
     } catch (e) {
       lastErr = e;
     }
@@ -206,7 +223,7 @@ export class TailscaleController {
     this.loading = true;
     try {
       const r = await runTailscaleCmd(["status", "--json"]);
-      if (r.code !== 0 && !r.stdout.trim().startsWith("{")) {
+      if (r.code !== 0 || !r.stdout || !r.stdout.trim().startsWith("{")) {
         throw new Error((r.stderr || r.stdout || "Tailscale daemon is not running").trim());
       }
       this.status = parseStatusJson(r.stdout);

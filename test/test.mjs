@@ -3,6 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
+import * as forwarding from "../mods/port-forward/forward.js";
+import { patchPortForwardSettings } from "../mods/tailscale/settings-patch.js";
+import { workspaceForSpace, workspaceContainsPath } from "../mods/arc-sidebar/workspaces.js";
 import {
   parseTailscaleStatusJson,
   formatSshTarget,
@@ -288,6 +291,7 @@ console.log("Running herdr-tailscale test suite...");
     shared: (k) => sharedStore.get(k),
     setShared: (k, v) => { sharedStore.set(k, v); },
     layout: () => ({ id: "sidebar", size: { px: 268 } }),
+    nextCommand: () => new Promise(() => {}),
   };
 
   globalThis.localStorage = {
@@ -297,6 +301,8 @@ console.log("Running herdr-tailscale test suite...");
 
   // Transform ESM imports/exports in mods/arc-sidebar/main.js to run in a Function
   const transformed = modSource
+    .replace(/import\s*\{[^}]+\}\s*from\s*"\.\/multi-workspace.js";/, "const MultiWorkspace = class {}; ")
+    .replace(/import\s*\{[^}]+\}\s*from\s*"\.\/workspaces.js";/, "const { workspaceForSpace, workspaceContainsPath } = __workspaceTools;")
     .replace(/import\s*\{[^}]+\}\s*from\s*"gpui-kit";/, "const { View, div, svg, image } = __gpuiKit;")
     .replace(/import\s*\{[^}]+\}\s*from\s*"gpui-base";/, "const { v_flex, h_flex, InputState, Input, Scrollbar } = __gpuiBase;")
     .replace(/import\s*\{[\s\S]*?\}\s*from\s*"herdr";/, "const { spaces, machines, panes, focused, run, openOverlay, closeOverlay, props, exec, home, pickFolder, window, theme, shared, setShared, layout } = __herdr;")
@@ -320,8 +326,8 @@ console.log("Running herdr-tailscale test suite...");
     Scrollbar: { vertical: () => makeElement("scrollbar") },
   };
 
-  const fn = new Function("__gpuiKit", "__gpuiBase", "__herdr", transformed);
-  const RegisteredView = fn(gpuiKitMock, gpuiBaseMock, herdrMock);
+  const fn = new Function("__gpuiKit", "__gpuiBase", "__herdr", "__workspaceTools", transformed);
+  const RegisteredView = fn(gpuiKitMock, gpuiBaseMock, herdrMock, { workspaceForSpace, workspaceContainsPath });
   assert.ok(RegisteredView, "ArcSidebar View must be defined");
 
   const mockCx = {
@@ -537,6 +543,7 @@ console.log("Running herdr-tailscale test suite...");
   assert.equal(sidebar.picked, "remote", "Focus on a remote terminal selects that machine");
   assert.ok(collectText(tree).includes("other-remote"), "Sidebar lists the focused machine");
   assert.ok(!collectText(tree).includes("local-app"), "Sidebar hides other machines' workspaces");
+  assert.equal(sharedStore.get("arc.selectedWorkspaceByMachine").remote, "remote::/home/dev/remote-app");
 
   mockSpaces = mockSpaces.filter((s) => s.id !== "sp-remote");
   mockPanes = mockPanes.filter((p) => p.terminal !== "term-remote");
@@ -546,18 +553,23 @@ console.log("Running herdr-tailscale test suite...");
   assert.equal(sidebar.picked, "remote", "Closing a terminal must keep the sidebar on that machine");
   assert.ok(collectText(tree).includes("other-remote"), "A remaining workspace on that machine stays listed");
   assert.ok(!collectText(tree).includes("local-app"), "The sidebar must not follow focus onto another machine");
-  assert.ok(
-    runCalls.some((call) => call.action === "space.select" && call.args.id === "sp-remote-2"),
-    "Focus should move to a remaining space on the same machine",
+  assert.equal(
+    runCalls.some((call) => call.action === "space.select"),
+    false,
+    "A close must not jump to another space on the same machine",
   );
 
   mockFocused = { space: "sp-remote-2", terminal: "term-remote-2" };
   tree = sidebar.render();
   assert.equal(sidebar.picked, "remote", "Settling on the remaining space stays on that machine");
+  assert.equal(sharedStore.get("arc.selectedWorkspaceByMachine").remote, "remote::/home/dev/other", "The workspace in focus becomes that machine's workspace");
 
   mockFocused = { space: "sp-local", terminal: "term-local" };
   tree = sidebar.render();
   assert.equal(sidebar.picked, null, "Focusing a terminal that is still open follows that machine");
+  assert.equal(sharedStore.get("arc.selectedWorkspace"), "::/home/developer/local-app", "Switching machines switches to that machine's workspace");
+  assert.equal(sharedStore.get("arc.selectedWorkspaceByMachine").remote, "remote::/home/dev/other", "The other machine keeps its own workspace");
+  assert.equal(sharedStore.get("arc.selectedWorkspaceByMachine")[""], "::/home/developer/local-app");
 
   mockFocused = { space: "sp-remote-2", terminal: "term-remote-2" };
   tree = sidebar.render();
@@ -578,7 +590,267 @@ console.log("Running herdr-tailscale test suite...");
     "With nothing left on this machine, do not select another machine's space",
   );
 
+  sharedStore.set("arc.workspaces", [{
+    id: "multi-1", kind: "multi", key: "multi:multi-1", machine: null,
+    name: "Cross-project task", path: "/tasks/payment", rootPath: "/tasks/payment",
+    mode: "link", status: "ready", projects: [{ alias: "web" }, { alias: "api" }], spaceIds: [],
+  }]);
+  mockSpaces = [{ id: "sp-multi", machine: null, folder: "/tasks/payment", tabs: [{ id: "tab-multi" }] }];
+  mockPanes = [{ tab: "tab-multi", terminal: "term-multi", cwd: "/projects/web", title: "task shell" }];
+  mockFocused = { space: "sp-multi", terminal: "term-multi" };
+  sidebar.picked = null;
+  sidebar.seenFocus = undefined;
+  tree = sidebar.render();
+  assert.equal(sharedStore.get("arc.workspaces").length, 1, "Multi-project root must not create a duplicate single-folder workspace");
+  assert.deepEqual(sharedStore.get("arc.workspaces")[0].spaceIds, ["sp-multi"], "Terminal membership is persisted by workspace ID");
+  assert.equal(sharedStore.get("arc.selectedWorkspace"), "::multi:multi-1");
+  assert.match(collectText(tree), /Cross-project task/);
+  mockSpaces[0].folder = "/projects/web";
+  tree = sidebar.render();
+  assert.equal(sharedStore.get("arc.workspaces").length, 1, "Persisted membership survives a changed terminal directory");
+  assert.equal(sharedStore.get("arc.selectedWorkspace"), "::multi:multi-1");
+  findById(tree, "arc-new-multi")._handlers.click({}, mockCx);
+  assert.equal(overlayCalls.at(-1).props.mode, "multi-workspace");
+
   console.log("✓ arc-sidebar workspace & terminal separation validated");
+}
+
+{
+  const valid = { machine: "remote", mode: "ssh", target: "dev@box", localPort: "8080", remoteHost: "127.0.0.1", remotePort: "3000" };
+  const rule = { ...forwarding.validateRule(valid), id: "test" };
+  assert.equal(rule.localPort, 8080);
+  for (const value of ["0", "65536", "1.5", "3e3", "3000;id", ""]) {
+    assert.throws(() => forwarding.validateRule({ ...valid, localPort: value }));
+    assert.throws(() => forwarding.validateRule({ ...valid, remotePort: value }));
+  }
+  for (const target of ["-oProxyCommand=whoami", "-Fx@host", "host;id", "host other", "user@-host"]) {
+    assert.throws(() => forwarding.validateRule({ ...valid, target }));
+  }
+  assert.throws(() => forwarding.validateRule({ ...valid, machine: "" }), /请选择远端机器/);
+  assert.throws(() => forwarding.validateRule({ ...valid, remoteHost: "localhost:22" }));
+  const ipv6 = forwarding.validateRule({ ...valid, target: "dev@[::1]", remoteHost: "[::1]" });
+  assert.ok(forwarding.forwardCommand(ipv6).includes("127.0.0.1:8080:[::1]:3000"));
+  assert.deepEqual(forwarding.machineConnection({ via: true, target: "tailscale ssh dev@box" }), { mode: "tailscale", target: "dev@box" });
+  assert.equal(forwarding.machineConnection({ via: true, target: "custom exec box" }).target, "");
+  assert.deepEqual(forwarding.forwardCommand({ ...rule, mode: "tailscale" }).slice(0, 3), ["tailscale", "ssh", "dev@box"]);
+  assert.ok(forwarding.startArgs(rule).includes("--no-parent"));
+  assert.ok(!forwarding.startArgs(rule).includes("--keep"));
+  assert.equal(forwarding.connectionReady("HERDR_PORT_FORWARD_READY\r\n"), true);
+  assert.equal(forwarding.connectionReady("LocalCommand=echo HERDR_PORT_FORWARD_READY"), false);
+
+  const source = fs.readFileSync(path.join(rootDir, "mods/port-forward/panel.js"), "utf8")
+    .replace(/^import .*;\n/gm, "")
+    .replace("export class PortForwardController", "return class PortForwardController");
+  const store = new Map();
+  let live = [];
+  let output = "HERDR_PORT_FORWARD_READY\n";
+  let nextAddress = 1;
+  let rejectStart = false;
+  let rejectKill = false;
+  const machineList = [{ name: "remote", target: "dev@box" }, { name: "other", target: "tailscale ssh dev@other", via: true }];
+  let holdList = null;
+  const calls = [];
+  const host = {
+    hc: async (args) => {
+      calls.push(args);
+      let data;
+      if (args[0] === "machine") data = { machines: machineList };
+      else if (args[0] === "ls") {
+        if (holdList) {
+          const hold = holdList;
+          holdList = null;
+          return hold;
+        }
+        data = { terminals: structuredClone(live) };
+      } else if (args[0] === "run") {
+        if (rejectStart) return { code: 1, stderr: "ssh missing", stdout: "" };
+        const terminal = { address: `t${nextAddress++}`, state: "live" };
+        live.push(terminal);
+        data = terminal;
+      } else if (args[0] === "read") data = { text: output };
+      else if (args[0] === "kill") {
+        if (rejectKill) return { code: 1, stderr: "cannot stop previous tunnel", stdout: "" };
+        live = live.map((item) => item.address === args[1] ? { ...item, state: "finished" } : item);
+        data = { ok: true };
+      } else throw new Error(`Unexpected command: ${args}`);
+      return { code: 0, stdout: JSON.stringify(data), stderr: "" };
+    },
+    shared: (key) => store.get(key),
+    setShared: (key, value) => store.set(key, value),
+    spaces: () => [], focused: () => null,
+  };
+  const InputState = { new: ({ value }) => ({ value: () => value, set_value: (next) => { value = next; }, on() {} }) };
+  const bindings = { View: class {}, InputState, ...host, ...forwarding };
+  const PortForward = new Function(...Object.keys(bindings), source)(...Object.values(bindings));
+  const tasks = [];
+  const cx = { focus_handle: () => ({ focus() {} }), notify() {}, timer: { every() {} }, spawn: (fn) => tasks.push(fn(cx)) };
+  const flush = async () => { while (tasks.length) await tasks.shift(); };
+  const view = new PortForward(null, cx);
+  await flush();
+  view.fields.localPort.set_value("8080");
+  view.fields.remotePort.set_value("3000");
+  view.add(cx);
+  assert.equal(store.get(forwarding.RULES_KEY).length, 1);
+  const saved = () => store.get(forwarding.RULES_KEY)[0];
+  view.act(saved(), "start", cx);
+  view.act(saved(), "start", cx);
+  await flush();
+  assert.equal(calls.filter((args) => args[0] === "run").length, 1, "Double-click must only start one process");
+  assert.equal(view.processes[saved().id].ready, true);
+  assert.equal(saved().readyTerminal, saved().terminal);
+  output = "recent output without readiness marker";
+  const reopened = new PortForward(null, cx);
+  await flush();
+  assert.equal(reopened.processes[saved().id].ready, true, "Reopening preserves confirmed readiness");
+  reopened.act(saved(), "remove", cx);
+  await flush();
+  assert.equal(store.get(forwarding.RULES_KEY).length, 1, "A live forwarding rule cannot be deleted");
+  reopened.act(saved(), "stop", cx);
+  await flush();
+  assert.equal(saved().terminal, null);
+  assert.equal(live[0].state, "finished");
+  rejectStart = true;
+  view.act(saved(), "start", cx);
+  await flush();
+  assert.match(saved().error, /ssh missing/);
+  assert.equal(saved().terminal, null, "A launch failure must not save a process address");
+  rejectStart = false;
+  output = "waiting for authentication";
+  view.act(saved(), "start", cx);
+  await flush();
+  assert.equal(view.processes[saved().id].ready, false, "A restarted process must not inherit readiness");
+  output = "bind: Address already in use";
+  live = live.map((item) => ({ ...item, state: "finished" }));
+  view.refresh(cx);
+  await flush();
+  assert.match(view.processes[saved().id].text, /Address already in use/);
+
+  let release;
+  const stale = { code: 0, stdout: JSON.stringify({ terminals: structuredClone(live) }), stderr: "" };
+  holdList = new Promise((resolve) => { release = resolve; });
+  view.refresh(cx);
+  view.act(saved(), "start", cx);
+  await tasks[tasks.length - 1];
+  release(stale);
+  await flush();
+  assert.equal(view.processes[saved().id].address, saved().terminal, "A stale refresh must not hide a newly started process");
+  assert.equal(view.processes[saved().id].state, "live");
+  assert.equal(view.fields.target, undefined, "The SSH target must not be editable");
+  view.selectMachine(machineList[1], cx);
+  view.fields.localPort.set_value("8080");
+  view.fields.remotePort.set_value("4000");
+  view.add(cx);
+  view.fields.localPort.set_value("8081");
+  view.fields.remotePort.set_value("4000");
+  view.add(cx);
+  assert.equal(store.get(forwarding.RULES_KEY).length, 3, "Different machines may save the same local port");
+  const [first, second, separate] = store.get(forwarding.RULES_KEY);
+  const getRule = (id) => store.get(forwarding.RULES_KEY).find((item) => item.id === id);
+  view.act(separate, "start", cx);
+  await flush();
+  const separateTerminal = getRule(separate.id).terminal;
+  const firstTerminal = getRule(first.id).terminal;
+  const switchCalls = calls.length;
+  view.act(second, "start", cx);
+  await flush();
+  assert.equal(getRule(first.id).terminal, null, "The previous rule on the same local port must be stopped");
+  assert.equal(live.find((item) => item.address === firstTerminal).state, "finished");
+  assert.ok(getRule(second.id).terminal, "The later forwarding rule must be started");
+  assert.equal(getRule(separate.id).terminal, separateTerminal, "A different local port must keep running");
+  const switching = calls.slice(switchCalls);
+  assert.ok(switching.findIndex((args) => args[0] === "kill") < switching.findIndex((args) => args[0] === "run"), "The old listener must close before starting the new one");
+  view.act(getRule(first.id), "start", cx);
+  reopened.act(getRule(second.id), "start", cx);
+  await flush();
+  assert.equal(getRule(first.id).terminal, null, "Rapid starts from multiple controllers must run in request order");
+  assert.ok(getRule(second.id).terminal, "The last requested rule must win");
+  const secondTerminal = getRule(second.id).terminal;
+  rejectKill = true;
+  const startsBeforeFailure = calls.filter((args) => args[0] === "run").length;
+  view.act(getRule(first.id), "start", cx);
+  await flush();
+  assert.match(getRule(first.id).error, /cannot stop previous tunnel/);
+  assert.equal(getRule(second.id).terminal, secondTerminal);
+  assert.equal(calls.filter((args) => args[0] === "run").length, startsBeforeFailure, "A stop failure must prevent a competing listener");
+  rejectKill = false;
+  view.act(getRule(second.id), "stop", cx);
+  await flush();
+  machineList[1].target = "tailscale ssh updated@other";
+  view.act(getRule(second.id), "start", cx);
+  await flush();
+  assert.equal(getRule(second.id).target, "updated@other", "Starting must use the current machine connection configuration");
+  assert.equal(getRule(second.id).mode, "tailscale");
+  for (const rule of [...store.get(forwarding.RULES_KEY)]) {
+    view.act(rule, "stop", cx);
+    await flush();
+    view.act(rule, "remove", cx);
+    await flush();
+  }
+  assert.deepEqual(store.get(forwarding.RULES_KEY), []);
+  const callCount = calls.length;
+  new PortForward({ section: "look" }, cx, true);
+  await flush();
+  assert.equal(calls.length, callCount, "An inactive settings tab must not start polling");
+  console.log("✓ port forwarding validation, lifecycle, readiness persistence & refresh races validated");
+}
+
+{
+  const original = `import { View } from "gpui-kit";
+import { theme } from "herdr";
+const SECTIONS = [{ id: "machines", title: "Machines", icon: "server" },];
+class Settings extends View {
+  init(_props, cx) { this.machineNotice = null; }
+  select(s, cx) {
+    this.handle.focus();
+    if (s.id === "machines") cx.notify();
+  }
+  render() { return this.section === "look" ? null : this.section === "machines"
+    ? this.machines(t) : null; }
+}`;
+  for (const source of [original, original.replace('const SECTIONS = [', 'const SECTIONS = [{ id: "tailscale", title: "Tailscale", icon: "tailscale" },')]) {
+    const patched = patchPortForwardSettings(source);
+    assert.match(patched, /title: "端口转发"/);
+    assert.match(patched, /new PortForwardController\(this, cx, true\)/);
+    assert.match(patched, /this\.portForward\.refresh\(cx, true\)/);
+    assert.match(patched, /this\.portForward\.render\(\)/);
+    assert.equal(patchPortForwardSettings(patched), patched, "Repeated patching must not duplicate the tab");
+    new Function(patched.replace(/^import .*;\n/gm, ""));
+  }
+  assert.throws(() => patchPortForwardSettings("class ChangedSettings {}"), /Settings 结构已变化/);
+  const files = new Map([
+    ["/app/frame/settings/main.js", original.replace('const SECTIONS = [', 'const SECTIONS = [{ id: "tailscale", title: "Tailscale", icon: "tailscale" },')],
+    ["/app/mods/tailscale/panel.js", "tailscale panel"],
+    ["/app/mods/tailscale/tailscale.svg", "<svg/>"],
+    ["/app/mods/port-forward/panel.js", "forwarding panel"],
+    ["/app/mods/port-forward/forward.js", "forwarding helpers"],
+  ]);
+  const syncSource = fs.readFileSync(path.join(rootDir, "mods/tailscale/settings-sync.js"), "utf8")
+    .replace(/^import .*;\n/gm, "").replace(/^export /gm, "");
+  let writes = 0;
+  const notices = [];
+  const ensurePatched = new Function("appHome", "readTextFile", "writeTextFile", "patchPortForwardSettings", "notify", `${syncSource}\nreturn ensureSettingsPatched;`)(
+    () => "/app",
+    async (file) => files.get(file) ?? null,
+    async (file, value, expected) => {
+      assert.equal(files.get(file) ?? null, expected);
+      files.set(file, value);
+      writes++;
+    },
+    patchPortForwardSettings,
+    (notice) => notices.push(notice),
+  );
+  assert.equal(await ensurePatched({}), true, "Startup must restore the forwarding tab even when Tailscale already exists");
+  assert.equal(files.get("/app/frame/settings/port-forward.js"), "forwarding panel");
+  const firstWrites = writes;
+  assert.equal(await ensurePatched({}), false);
+  assert.equal(writes, firstWrites, "An unchanged sync must not reload settings repeatedly");
+  files.set("/app/frame/settings/main.js", original);
+  files.delete("/app/mods/port-forward/panel.js");
+  assert.equal(await ensurePatched({}), true);
+  assert.match(files.get("/app/frame/settings/main.js"), /id: "tailscale"/, "A missing forwarding module must not block Tailscale restoration");
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].level, "error", "A failed forwarding sync must be visible");
+  console.log("✓ settings tab insertion, startup restoration & idempotence validated");
 }
 
 fs.rmSync(tempDir, { recursive: true, force: true });

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { patchPortForwardSettings } from "./mods/tailscale/settings-patch.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const appHome = process.env.HERDR_APP_HOME || path.join(os.homedir(), ".config", "herdr-app");
@@ -90,6 +91,9 @@ export function installToHerdrApp() {
   if (fs.existsSync(settingsDir)) {
     copyFile(path.join(srcModDir, "tailscale.svg"), path.join(settingsDir, "tailscale.svg"));
     copyFile(path.join(srcModDir, "panel.js"), path.join(settingsDir, "panel.js"));
+    const forwardModDir = path.join(__dirname, "mods", "port-forward");
+    copyFile(path.join(forwardModDir, "panel.js"), path.join(settingsDir, "port-forward.js"));
+    copyFile(path.join(forwardModDir, "forward.js"), path.join(settingsDir, "forward.js"));
 
     const settingsMainPath = path.join(settingsDir, "main.js");
     if (fs.existsSync(settingsMainPath)) {
@@ -121,7 +125,9 @@ export function installToHerdrApp() {
         );
         fs.writeFileSync(settingsMainPath, src, "utf8");
       }
-      console.log(`✓ Patched Settings modal with Tailscale tab at ${settingsMainPath}`);
+      const patched = patchPortForwardSettings(src);
+      if (patched !== src) fs.writeFileSync(settingsMainPath, patched, "utf8");
+      console.log(`✓ Patched Settings with Tailscale and port forwarding tabs at ${settingsMainPath}`);
     }
   }
 }
