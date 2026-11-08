@@ -1,5 +1,5 @@
 import { appHome, openOverlay, readTextFile, writeTextFile, notify } from "herdr";
-import { patchPortForwardSettings } from "./settings-patch.js";
+import { patchPortForwardSettings, patchCaddySettings } from "./settings-patch.js";
 
 const SYNC_KEY = "tailscale-settings-sync";
 
@@ -70,6 +70,25 @@ export async function ensureSettingsPatched(cx) {
     patched = patchPortForwardSettings(patched);
   } catch (error) {
     notify({ title: "无法加载端口转发设置", body: String(error.message ?? error), level: "error" });
+  }
+
+  if (typeof patchCaddySettings === "function") {
+    const [caddyPanel, caddyHelper] = await Promise.all([
+      readTextFile(`${home}/mods/caddy/panel.js`),
+      readTextFile(`${home}/mods/caddy/caddy.js`),
+    ]);
+    if (caddyPanel !== null && caddyHelper !== null) {
+      try {
+        for (const [text, destination] of [[caddyPanel, "caddy-panel.js"], [caddyHelper, "caddy.js"]]) {
+          const target = `${settingsDir}/${destination}`;
+          const existing = await readTextFile(target);
+          if (existing !== text) await writeTextFile(target, text, existing);
+        }
+        patched = patchCaddySettings(patched);
+      } catch (error) {
+        notify({ title: "无法加载 Caddy 反代设置", body: String(error.message ?? error), level: "error" });
+      }
+    }
   }
 
   if (patched !== rawMain) {

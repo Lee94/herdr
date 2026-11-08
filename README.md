@@ -11,6 +11,8 @@
 | `mods/arc-sidebar/` | Arc 侧边栏。顶上一排机器按钮，下面按目录收成文件夹，文件夹里直接列终端。Agents 列表不在这个 mod 里。 |
 | `layouts/arc.json` | 从 `main` 0.1.13 克隆的 layout。侧边栏是 `arc-sidebar`，下面仍是内置 `agents`。 |
 | `mods/tailscale/` | Tailscale 面板。命令面板 `mod.open` 打开浮层，并在 Settings 的 Machines 下补一个 Tailscale 标签。 |
+| `mods/port-forward/` | SSH / Tailscale SSH 端口转发面板。通过 `herdr-core` 在后台维持端口转发进程。 |
+| `mods/caddy/` | 内置 Caddy 反代与 HTTPS 面板。按需自动下载 Caddy 到 `~/.config/herdr-app/bin/`，管理 `Caddyfile` 与后台反代进程。 |
 | `herdr-plugin.toml`、`src/`、`test/` | Tailscale CLI 插件。`herdr plugin link` 指向本仓库根目录。用法见 [docs/tailscale.md](docs/tailscale.md)。 |
 
 每个 mod 目录里的 `jsconfig.json` 是编辑器配置，Herdr 不会覆盖已有的这份文件。

@@ -4,7 +4,8 @@ import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import * as forwarding from "../mods/port-forward/forward.js";
-import { patchPortForwardSettings } from "../mods/tailscale/settings-patch.js";
+import * as caddy from "../mods/caddy/caddy.js";
+import { patchPortForwardSettings, patchCaddySettings } from "../mods/tailscale/settings-patch.js";
 import { createGitClient, workspaceForSpace, workspaceContainsPath } from "../mods/arc-sidebar/workspaces.js";
 import {
   parseTailscaleStatusJson,
@@ -814,9 +815,16 @@ class Settings extends View {
     assert.match(patched, /this\.portForward\.refresh\(cx, true\)/);
     assert.match(patched, /this\.portForward\.render\(\)/);
     assert.equal(patchPortForwardSettings(patched), patched, "Repeated patching must not duplicate the tab");
-    new Function(patched.replace(/^import .*;\r?\n/gm, ""));
+    const withCaddy = patchCaddySettings(patched);
+    assert.match(withCaddy, /title: "Caddy 反代"/);
+    assert.match(withCaddy, /new CaddyController\(this, cx, true\)/);
+    assert.match(withCaddy, /this\.caddy\.refresh\(cx, true\)/);
+    assert.match(withCaddy, /this\.caddy\.render\(\)/);
+    assert.equal(patchCaddySettings(withCaddy), withCaddy, "Repeated Caddy patching must not duplicate the tab");
+    new Function(withCaddy.replace(/^import .*;\r?\n/gm, ""));
   }
   assert.throws(() => patchPortForwardSettings("class ChangedSettings {}"), /Settings 结构已变化/);
+  assert.throws(() => patchCaddySettings("class ChangedSettings {}"), /Settings 结构已变化/);
   const files = new Map([
     ["/app/frame/settings/main.js", original.replace('const SECTIONS = [', 'const SECTIONS = [{ id: "tailscale", title: "Tailscale", icon: "tailscale" },')],
     ["/app/mods/tailscale/panel.js", "tailscale panel"],
@@ -851,6 +859,204 @@ class Settings extends View {
   assert.equal(notices.length, 1);
   assert.equal(notices[0].level, "error", "A failed forwarding sync must be visible");
   console.log("✓ settings tab insertion, startup restoration & idempotence validated");
+}
+
+// 8. Validate Caddy reverse proxy & HTTPS mod (validation, Caddyfile generation, auto-download, hot-reload)
+{
+  const r1 = caddy.validateRoute({
+    domain: "app.localhost",
+    upstream: "3000",
+    tlsMode: "internal",
+    note: "Frontend",
+  });
+  assert.equal(r1.domain, "app.localhost");
+  assert.equal(r1.upstream, "127.0.0.1:3000");
+  assert.equal(r1.tlsMode, "internal");
+  assert.equal(caddy.routeUrl(r1), "https://app.localhost");
+
+  const r2 = caddy.validateRoute({
+    domain: "dev.tail1234.ts.net:8443",
+    upstream: "https://127.0.0.1:9443",
+    tlsMode: "auto",
+    insecureUpstream: true,
+  });
+  assert.equal(r2.domain, "dev.tail1234.ts.net:8443");
+  assert.equal(r2.upstream, "https://127.0.0.1:9443");
+  assert.equal(r2.tlsMode, "auto");
+  assert.equal(r2.insecureUpstream, true);
+
+  const r3 = caddy.validateRoute({
+    domain: ":8080",
+    upstream: "[::1]:4000",
+    tlsMode: "http",
+  });
+  assert.equal(r3.domain, ":8080");
+  assert.equal(caddy.formatSiteAddress(r3), "http://:8080");
+  assert.equal(caddy.routeUrl(r3), "http://localhost:8080");
+
+  // Reject invalid / injection inputs
+  assert.throws(() => caddy.validateRoute({ domain: ":8443", upstream: "3000", tlsMode: "internal" }), /启用 HTTPS 时需要指定域名/);
+  assert.throws(() => caddy.validateRoute({ domain: "bad.localhost { respond 200 }", upstream: "3000" }));
+  assert.throws(() => caddy.validateRoute({ domain: "app.localhost", upstream: "127.0.0.1:99999" }));
+
+  const caddyfile = caddy.buildCaddyfile([r1, r2, r3, { ...r1, domain: "disabled.localhost", enabled: false }], { adminPort: 2019 });
+  assert.match(caddyfile, /admin 127\.0\.0\.1:2019/);
+  assert.match(caddyfile, /app\.localhost \{\n  tls internal\n  reverse_proxy 127\.0\.0\.1:3000\n\}/);
+  assert.match(caddyfile, /dev\.tail1234\.ts\.net:8443 \{\n  reverse_proxy https:\/\/127\.0\.0\.1:9443 \{\n    transport http \{\n      tls_insecure_skip_verify\n    \}\n  \}\n\}/);
+  assert.match(caddyfile, /http:\/\/:8080 \{\n  reverse_proxy \[::1\]:4000\n\}/);
+  assert.ok(!caddyfile.includes("disabled.localhost"), "Disabled routes must be omitted from Caddyfile");
+
+  // Auto-download command generation across platforms
+  const winDl = caddy.downloadCaddyCommand("C:/Users/dev/.config/herdr-app", "windows", "x64");
+  assert.equal(winDl.command, "powershell.exe");
+  assert.equal(winDl.binPath, "C:/Users/dev/.config/herdr-app/bin/caddy.exe");
+  assert.equal(winDl.url, "https://caddyserver.com/api/download?os=windows&arch=amd64");
+
+  const macDl = caddy.downloadCaddyCommand("/Users/dev/.config/herdr-app", "macos", "arm64");
+  assert.equal(macDl.command, "sh");
+  assert.equal(macDl.binPath, "/Users/dev/.config/herdr-app/bin/caddy");
+  assert.equal(macDl.url, "https://caddyserver.com/api/download?os=darwin&arch=arm64");
+
+  assert.equal(caddy.parseCaddyVersion("v2.8.4 h1:q3pe0wpBj1OcHFZ3n/1nl4V4bxBrYoSoab7rL9BMYNk=\n"), "v2.8.4");
+  assert.equal(caddy.serverReady('{"level":"info","msg":"serving initial configuration"}'), true);
+
+  // Controller lifecycle: auto-download on start, Caddyfile writing, hot-reload on route mutation
+  const panelSource = fs.readFileSync(path.join(rootDir, "mods/caddy/panel.js"), "utf8")
+    .replace(/^import .*;\r?\n/gm, "")
+    .replace(/^import \{[\s\S]*?\} from ".*";\r?\n/gm, "")
+    .replace(/^export function /gm, "function ")
+    .replace("export class CaddyController", "return class CaddyController");
+
+  const store = new Map();
+  const files = new Map();
+  const execCalls = [];
+  const hcCalls = [];
+  let binInstalled = false;
+  let liveServer = null;
+  let liveTunnels = [];
+  const machineList = [{ name: "gpu-box", target: "tailscale ssh dev@gpu-box", via: true }];
+
+  const host = {
+    exec: async (cmd, args) => {
+      execCalls.push([cmd, args]);
+      if (args?.[0] === "version") {
+        if (!binInstalled) return { code: 1, stdout: "", stderr: "not found" };
+        return { code: 0, stdout: "v2.8.4 h1:abc\n", stderr: "" };
+      }
+      if (cmd === "powershell.exe" || cmd === "sh") {
+        binInstalled = true;
+        return { code: 0, stdout: "v2.8.4\n", stderr: "" };
+      }
+      if (args?.[0] === "reload") {
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (args?.[0] === "trust") {
+        return { code: 0, stdout: "trusted", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    hc: async (args) => {
+      hcCalls.push(args);
+      if (args[0] === "machine") {
+        return { code: 0, stdout: JSON.stringify({ machines: machineList }), stderr: "" };
+      }
+      if (args[0] === "ls") {
+        if (args.includes("mod=caddy-tunnel")) {
+          return { code: 0, stdout: JSON.stringify({ terminals: liveTunnels }), stderr: "" };
+        }
+        return { code: 0, stdout: JSON.stringify({ terminals: liveServer ? [liveServer] : [] }), stderr: "" };
+      }
+      if (args[0] === "run") {
+        if (args.includes("mod=caddy-tunnel")) {
+          const term = { address: `t-tun-${liveTunnels.length + 1}`, state: "live" };
+          liveTunnels.push(term);
+          return { code: 0, stdout: JSON.stringify(term), stderr: "" };
+        }
+        liveServer = { address: "t-caddy-1", state: "live" };
+        return { code: 0, stdout: JSON.stringify(liveServer), stderr: "" };
+      }
+      if (args[0] === "read") {
+        const text = String(args[1]).startsWith("t-tun-")
+          ? "HERDR_CADDY_TUNNEL_READY\n"
+          : "serving initial configuration\n";
+        return { code: 0, stdout: JSON.stringify({ text }), stderr: "" };
+      }
+      if (args[0] === "kill") {
+        if (liveServer?.address === args[1]) liveServer = null;
+        liveTunnels = liveTunnels.filter((t) => t.address !== args[1]);
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+      }
+      throw new Error(`Unexpected hc call: ${args}`);
+    },
+    theme: () => ({}),
+    shared: (k) => store.get(k),
+    setShared: (k, v) => store.set(k, v),
+    props: () => ({}),
+    closeOverlay: () => {},
+    run: () => {},
+    notify: () => {},
+    window: () => ({ platform: "windows" }),
+    appHome: () => "/app",
+    readTextFile: async (p) => files.get(p) ?? null,
+    writeTextFile: async (p, content) => { files.set(p, content); },
+    process: { platform: "win32", arch: "x64" },
+    div: () => ({}),
+    v_flex: () => ({}),
+    h_flex: () => ({}),
+    Input: { new: () => ({}) },
+    InputState: { new: ({ value }) => ({ value: () => value, set_value: (next) => { value = next; }, on() {} }) },
+    ...caddy,
+  };
+
+  const CaddyController = new Function(...Object.keys(host), panelSource)(...Object.values(host));
+  const tasks = [];
+  const cx = { focus_handle: () => ({ focus() {} }), notify() {}, timer: { every() {} }, spawn: (fn) => tasks.push(fn(cx)) };
+  const flush = async () => { while (tasks.length) await tasks.shift(); };
+
+  const ctrl = new CaddyController(null, cx);
+  await flush();
+  assert.equal(ctrl.binary.installed, false, "Initially Caddy binary is not installed");
+  assert.equal(ctrl.machines.length, 1, "Remote machines must be loaded");
+
+  // Starting server when binary is missing should auto-download Caddy and start server
+  ctrl.act("start", cx);
+  await flush();
+  assert.equal(binInstalled, true, "Starting Caddy must auto-download binary if missing");
+  assert.equal(ctrl.binary.installed, true);
+  assert.equal(ctrl.binary.version, "v2.8.4");
+  assert.equal(ctrl.server?.state, "live");
+  assert.equal(ctrl.server?.ready, true);
+  assert.ok(files.has("/app/data/Caddyfile"), "Caddyfile must be written before starting");
+
+  // Adding a local route while server is live should write Caddyfile and trigger hot reload
+  ctrl.fields.domain.set_value("api.localhost");
+  ctrl.fields.upstream.set_value("4000");
+  ctrl.addRoute(cx);
+  await flush();
+  assert.equal(store.get(caddy.ROUTES_KEY).length, 1);
+  assert.match(files.get("/app/data/Caddyfile"), /api\.localhost/);
+  assert.ok(execCalls.some(([, args]) => args?.[0] === "reload"), "Adding a route while running must hot-reload Caddy");
+
+  // Adding a remote machine route auto-generates domain (if omitted), starts SSH tunnel, and proxies to local tunnel port
+  ctrl.selectMachine("gpu-box", cx);
+  ctrl.fields.domain.set_value("");
+  ctrl.fields.upstream.set_value("3000");
+  ctrl.addRoute(cx);
+  await flush();
+  assert.equal(store.get(caddy.ROUTES_KEY).length, 2);
+  const remoteRoute = store.get(caddy.ROUTES_KEY)[1];
+  assert.equal(remoteRoute.domain, "gpu-box-3000.localhost");
+  assert.equal(remoteRoute.machine, "gpu-box");
+  assert.equal(remoteRoute.tunnelPort, 21000);
+  assert.equal(liveTunnels.length, 1, "Remote route must automatically start an SSH tunnel when Caddy is running");
+  assert.match(files.get("/app/data/Caddyfile"), /gpu-box-3000\.localhost \{\n  tls internal\n  reverse_proxy 127\.0\.0\.1:21000\n\}/);
+
+  // Stop server also tears down remote tunnels
+  ctrl.act("stop", cx);
+  await flush();
+  assert.equal(ctrl.server, null);
+  assert.equal(liveTunnels.length, 0, "Stopping Caddy must stop managed SSH tunnels");
+  console.log("✓ Caddy reverse proxy & HTTPS mod (auto-download, remote machine SSH tunnel, Caddyfile, lifecycle & hot-reload) validated");
 }
 
 fs.rmSync(tempDir, { recursive: true, force: true });

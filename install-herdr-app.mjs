@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { patchPortForwardSettings } from "./mods/tailscale/settings-patch.js";
+import { patchPortForwardSettings, patchCaddySettings } from "./mods/tailscale/settings-patch.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const appHome = process.env.HERDR_APP_HOME || path.join(os.homedir(), ".config", "herdr-app");
@@ -94,6 +94,9 @@ export function installToHerdrApp() {
     const forwardModDir = path.join(__dirname, "mods", "port-forward");
     copyFile(path.join(forwardModDir, "panel.js"), path.join(settingsDir, "port-forward.js"));
     copyFile(path.join(forwardModDir, "forward.js"), path.join(settingsDir, "forward.js"));
+    const caddyModDir = path.join(__dirname, "mods", "caddy");
+    copyFile(path.join(caddyModDir, "panel.js"), path.join(settingsDir, "caddy-panel.js"));
+    copyFile(path.join(caddyModDir, "caddy.js"), path.join(settingsDir, "caddy.js"));
 
     const settingsMainPath = path.join(settingsDir, "main.js");
     if (fs.existsSync(settingsMainPath)) {
@@ -125,9 +128,10 @@ export function installToHerdrApp() {
         );
         fs.writeFileSync(settingsMainPath, src, "utf8");
       }
-      const patched = patchPortForwardSettings(src);
+      let patched = patchPortForwardSettings(src);
+      patched = patchCaddySettings(patched);
       if (patched !== src) fs.writeFileSync(settingsMainPath, patched, "utf8");
-      console.log(`✓ Patched Settings with Tailscale and port forwarding tabs at ${settingsMainPath}`);
+      console.log(`✓ Patched Settings with Tailscale, port forwarding, and Caddy tabs at ${settingsMainPath}`);
     }
   }
 }
