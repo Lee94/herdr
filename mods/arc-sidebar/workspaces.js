@@ -19,7 +19,7 @@ export function createWorkspaceClient(exec) {
         }
       }
     }
-    if (!interpreter) throw new Error("Python 3 is required on the workspace machine. Install it and retry.");
+    if (!interpreter) throw new Error("这台机器需要 Python 3。请安装后重试。");
     const result = await exec(interpreter[0], [
       ...interpreter.slice(1), "-I", "-c", workspaceBackend,
       JSON.stringify({ ...data, machine, action }),
@@ -28,9 +28,9 @@ export function createWorkspaceClient(exec) {
     try {
       response = JSON.parse(result.stdout);
     } catch {
-      throw new Error((result.stderr || result.stdout || "Workspace operation returned no result").trim());
+      throw new Error((result.stderr || result.stdout || "工作区操作没有返回结果").trim());
     }
-    if (result.code !== 0 || response.error) throw new Error(response.error || result.stderr || "Workspace operation failed");
+    if (result.code !== 0 || response.error) throw new Error(response.error || result.stderr || "工作区操作失败");
     return response.workspace;
   };
 }
@@ -57,7 +57,7 @@ export function agentArguments(agent, workspace) {
   const paths = workspace.projects.filter((project) => project.status === "ready").map((project) => project.realPath);
   const executable = String(argv[0] ?? "").split(/[\\/]/).pop().replace(/\.(exe|cmd)$/i, "");
   if (executable !== "claude" && paths.length) {
-    throw new Error("Automatic access to symlink targets is currently supported for Claude Code. Open a terminal and configure this agent's directory permissions before starting it.");
+    throw new Error("目前只有 Claude Code 会自动获得链接目标的访问权限。请先打开终端，为这个 Agent 配置目录权限后再启动。");
   }
   if (paths.length) argv.push("--add-dir", ...paths);
   return argv;

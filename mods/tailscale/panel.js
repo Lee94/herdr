@@ -93,17 +93,17 @@ async function runTailscaleCmd(args) {
       }
       if (r && r.code === 0) {
         if (args.includes("--json") && (!r.stdout || !r.stdout.trim().startsWith("{"))) {
-          lastErr = (r.stderr || r.stdout || "Invalid JSON output").trim();
+          lastErr = (r.stderr || r.stdout || "Tailscale 返回的不是有效 JSON").trim();
           continue;
         }
         return { ...r, bin };
       }
-      lastErr = (r?.stderr || r?.stdout || `Exit code ${r?.code}`).trim();
+      lastErr = (r?.stderr || r?.stdout || `退出码 ${r?.code}`).trim();
     } catch (e) {
       lastErr = e;
     }
   }
-  return { code: 1, stdout: "", stderr: String(lastErr ?? "Tailscale CLI not found"), bin: "tailscale" };
+  return { code: 1, stdout: "", stderr: String(lastErr ?? "找不到 Tailscale 命令"), bin: "tailscale" };
 }
 
 function parseStatusJson(raw) {
@@ -129,11 +129,11 @@ function parseStatusJson(raw) {
       shortName: short,
       dnsName: dns,
       ipv4,
-      os: n.OS || "unknown",
+      os: n.OS || "未知",
       online: Boolean(n.Online),
       active: Boolean(n.Active),
       sshEnabled: Array.isArray(n.sshHostKeys) && n.sshHostKeys.length > 0,
-      route: direct ? `direct (${n.CurAddr})` : relay ? `relay:${relay}` : "idle",
+      route: direct ? `直连 (${n.CurAddr})` : relay ? `中继 ${relay}` : "空闲",
     };
   };
 
@@ -161,6 +161,21 @@ function parseStatusJson(raw) {
   };
 }
 
+function placeLabel(place) {
+  return { tab: "新标签", right: "向右分屏", down: "向下分屏", space: "新空间" }[place] || place;
+}
+
+function backendLabel(state) {
+  return {
+    Running: "运行中",
+    NeedsLogin: "需要登录",
+    Stopped: "已停止",
+    Starting: "启动中",
+    NoState: "无状态",
+    Unknown: "未知",
+  }[state] || state || "未知";
+}
+
 export class TailscaleController {
   constructor(hostView, cx) {
     this.view = hostView;
@@ -172,19 +187,20 @@ export class TailscaleController {
     this.peerBusy = {}; // peerKey -> string
     this.peerMsg = {}; // peerKey -> { text, ok }
     this.peerAuth = {}; // peerKey -> { user, pass, showPass }
+    this.expandedKey = null;
     this.showCustomPass = false;
     this.filterText = "";
     this.customTarget = "";
     this.customPassword = "";
     this.customMode = "ssh";
 
-    this.filterInput = InputState.new({ placeholder: "Filter hosts by name, IP, or OS…" });
+    this.filterInput = InputState.new({ placeholder: "按名称、IP 或系统筛选…" });
     this.filterInput.on("change", (_e, cx) => {
       this.filterText = this.filterInput.value();
       cx.notify();
     });
 
-    this.customInput = InputState.new({ placeholder: "user@100.x.y.z or host.ts.net" });
+    this.customInput = InputState.new({ placeholder: "user@100.x.y.z 或 host.ts.net" });
     this.customInput.on("change", (_e, cx) => {
       this.customTarget = this.customInput.value();
       cx.notify();
@@ -200,7 +216,7 @@ export class TailscaleController {
       }
     });
 
-    this.customPassInput = InputState.new({ placeholder: "SSH password (optional)" });
+    this.customPassInput = InputState.new({ placeholder: "SSH 密码（可选）" });
     this.customPassInput.set_masked(true);
     this.customPassInput.on("change", (_e, cx) => {
       this.customPassword = this.customPassInput.value();
@@ -218,13 +234,14 @@ export class TailscaleController {
     });
   }
 
-  async refresh() {
+  async refresh(cx) {
     if (this.loading) return;
     this.loading = true;
+    if (typeof cx?.notify === "function") cx.notify();
     try {
       const r = await runTailscaleCmd(["status", "--json"]);
       if (r.code !== 0 || !r.stdout || !r.stdout.trim().startsWith("{")) {
-        throw new Error((r.stderr || r.stdout || "Tailscale daemon is not running").trim());
+        throw new Error((r.stderr || r.stdout || "Tailscale 没有在运行").trim());
       }
       this.status = parseStatusJson(r.stdout);
       for (const peer of this.status.peers) this.ensurePeerFields(peer);
@@ -233,6 +250,7 @@ export class TailscaleController {
       this.error = String(e);
     } finally {
       this.loading = false;
+      if (typeof cx?.notify === "function") cx.notify();
     }
   }
 
@@ -313,9 +331,9 @@ export class TailscaleController {
     const key = this.peerKey(p);
     const existing = this.peerAuth[key];
     if (existing) return existing;
-    const user = InputState.new({ placeholder: "username" });
+    const user = InputState.new({ placeholder: "用户名" });
     user.set_value(this.peerUser(p));
-    const pass = InputState.new({ placeholder: "leave empty to use a key" });
+    const pass = InputState.new({ placeholder: "留空则使用密钥" });
     pass.set_masked(true);
     pass.set_value(this.peerPassword(p));
     const fields = { user, pass, showPass: false };
@@ -415,9 +433,9 @@ export class TailscaleController {
     cx.spawn(async (cx) => {
       try {
         const r = await runTailscaleCmd([wantUp ? "up" : "down"]);
-        if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Command failed").trim());
-        await this.refresh();
-        this.notice = wantUp ? "Connected to Tailscale." : "Disconnected from Tailscale.";
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout || "命令失败").trim());
+        await this.refresh(cx);
+        this.notice = wantUp ? "已连接到 Tailscale。" : "已断开 Tailscale。";
       } catch (e) {
         this.error = String(e);
       } finally {
@@ -437,7 +455,7 @@ export class TailscaleController {
       try {
         const target = p.ipv4 || p.dnsName || p.shortName;
         const r = await runTailscaleCmd(["ping", "--c=1", "--timeout=4s", target]);
-        const line = ((r.stdout || r.stderr || "").trim().split(/\r?\n/)[0] || "No response").trim();
+        const line = ((r.stdout || r.stderr || "").trim().split(/\r?\n/)[0] || "没有响应").trim();
         this.peerMsg[key] = { text: line, ok: r.code === 0 };
       } catch (e) {
         this.peerMsg[key] = { text: String(e), ok: false };
@@ -475,8 +493,8 @@ export class TailscaleController {
 
       const cmdDisplay = mode === "tailscale-ssh" ? `tailscale ssh ${target}` : `ssh ${target}`;
       notify({
-        title: `Connecting to ${title}`,
-        body: `${cmdDisplay}${password ? " (with password)" : ""} (${place})`,
+        title: `正在连接 ${title}`,
+        body: `${cmdDisplay}${password ? "（使用密码）" : ""}（${placeLabel(place)}）`,
         level: "info",
       });
 
@@ -530,10 +548,10 @@ export class TailscaleController {
                   message: (r.stderr || r.stdout).trim(),
                 };
         } catch {
-          why = { message: (r.stderr || r.stdout || "Connection failed").trim() };
+          why = { message: (r.stderr || r.stdout || "连接失败").trim() };
         }
         if (!why) {
-          this.peerMsg[key] = { text: `Added ${target} (${mode}) to Herdr Machines.`, ok: true };
+          this.peerMsg[key] = { text: `已把 ${target}（${mode}）加入机器列表。`, ok: true };
           if (typeof this.view.loadMachines === "function") await this.view.loadMachines();
         } else if (
           ["hc_missing", "incompatible", "login_needed", "auth_failed", "host_key"].includes(why.kind) ||
@@ -578,8 +596,8 @@ export class TailscaleController {
             });
             this.peerMsg[key] = {
               text: password
-                ? "Auto-filling SSH password in the setup terminal…"
-                : "Complete SSH setup in the popup terminal.",
+                ? "正在设置终端里自动填写 SSH 密码…"
+                : "请在弹出的终端里完成 SSH 设置。",
               ok: true,
             };
             cx.notify();
@@ -588,10 +606,10 @@ export class TailscaleController {
               if (typeof this.view.loadMachines === "function") await this.view.loadMachines();
             }
           } else {
-            this.peerMsg[key] = { text: why.message || "Setup required in terminal.", ok: false };
+            this.peerMsg[key] = { text: why.message || "需要在终端里完成设置。", ok: false };
           }
         } else {
-          this.peerMsg[key] = { text: why.message || "Failed to add machine.", ok: false };
+          this.peerMsg[key] = { text: why.message || "添加机器失败。", ok: false };
         }
       } finally {
         delete this.peerBusy[key];
@@ -614,8 +632,10 @@ export class TailscaleController {
 
   segmented(t, idPrefix, options, current, onSelect, compact = false) {
     return h_flex()
-      .p(2)
-      .gap(2)
+      .flex_none()
+      .flex_wrap()
+      .p(3)
+      .gap(3)
       .rounded(8)
       .border_1()
       .border_color(t.border)
@@ -625,14 +645,24 @@ export class TailscaleController {
           const on = current === val;
           return div()
             .id(`${idPrefix}-${val}`)
-            .px(compact ? 8 : 10)
-            .py(compact ? 3 : 4)
+            .px(compact ? 11 : 12)
+            .py(compact ? 5 : 6)
             .rounded(6)
+            .border_1()
             .text_size(compact ? 11.5 : 12.5)
             .cursor_pointer()
-            .when(on, (el) => el.bg(t.raised).text_color(t.foreground).border_1().border_color(t.border))
-            .when(!on, (el) => el.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
-            .on_click((_e, cx) => onSelect(val, cx))
+            .when(on, (el) => el.bg(t.raised).text_color(t.foreground).border_color(t.border))
+            .when(!on, (el) =>
+              el
+                .border_color(t.background)
+                .text_color(t.muted)
+                .hover((s) => s.text_color(t.foreground).bg(t.hover)),
+            )
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              onSelect(val, cx);
+            })
             .child(label);
         }),
       );
@@ -640,6 +670,7 @@ export class TailscaleController {
 
   renderPeerRow(t, p, cfg) {
     const key = this.peerKey(p);
+    const open = this.expandedKey === key;
     const busy = this.peerBusy[key];
     const msg = this.peerMsg[key];
     const pass = this.peerPassword(p, cfg);
@@ -648,13 +679,12 @@ export class TailscaleController {
     const added = this.isMachineAdded(p);
     const fields = this.peerAuth[key];
     const dotColor = p.online ? t.ansi2 : t.dim;
-    const cmdPrefix = peerMode === "tailscale-ssh" ? "tailscale ssh" : "ssh";
 
     const btn = (id, label, onClick, primary = false) =>
       div()
         .id(id)
-        .px(10)
-        .py(5)
+        .px(12)
+        .py(6)
         .rounded(7)
         .border_1()
         .border_color(primary ? t.accent : t.border)
@@ -664,14 +694,18 @@ export class TailscaleController {
         .text_color(primary ? t.accent_foreground : t.foreground)
         .cursor_pointer()
         .hover((s) => (primary ? s.opacity(0.9) : s.bg(t.hover)))
-        .on_click(onClick)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          onClick(_e, cx);
+        })
         .child(label);
 
     const textInput = (state) =>
       Input.new(state)
         .w_full()
-        .h(30)
-        .px(10)
+        .h(32)
+        .px(12)
         .rounded(7)
         .border_1()
         .border_color(t.input)
@@ -684,20 +718,37 @@ export class TailscaleController {
         .w_full()
         .gap(12)
         .items_center()
-        .child(div().w(72).flex_none().text_size(12).text_color(t.dim).child(label))
+        .child(div().w(48).flex_none().text_size(12).text_color(t.dim).child(label))
         .child(div().flex_1().min_w(0).child(control));
 
     return v_flex()
       .w_full()
-      .py(12)
-      .gap(10)
       .border_b(1)
       .border_color(t.border)
       .child(
         h_flex()
+          .id(`ts-peer-${p.id}`)
           .w_full()
           .gap(10)
+          .px(10)
+          .py(10)
           .items_center()
+          .cursor_pointer()
+          .rounded(8)
+          .when(open, (el) => el.bg(t.raised))
+          .when(!open, (el) => el.hover((s) => s.bg(t.hover)))
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => {
+            cx.stop_propagation();
+            this.expandedKey = open ? null : key;
+            cx.notify();
+          })
+          .child(
+            svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`)
+              .size(11)
+              .flex_none()
+              .text_color(t.dim),
+          )
           .child(div().w(8).h(8).flex_none().rounded(4).bg(dotColor))
           .child(
             v_flex()
@@ -706,15 +757,27 @@ export class TailscaleController {
               .gap(2)
               .child(
                 h_flex()
+                  .w_full()
                   .gap(6)
                   .items_center()
-                  .child(div().text_size(14).font_medium().text_color(t.foreground).child(p.shortName))
+                  .min_w(0)
                   .child(
                     div()
-                      .px(6)
-                      .py(1)
+                      .flex_1()
+                      .min_w(0)
+                      .truncate()
+                      .text_size(14)
+                      .font_medium()
+                      .text_color(t.foreground)
+                      .child(p.shortName),
+                  )
+                  .child(
+                    div()
+                      .flex_none()
+                      .px(8)
+                      .py(2)
                       .rounded(4)
-                      .bg(t.raised)
+                      .bg(open ? t.background : t.raised)
                       .text_size(11)
                       .text_color(t.muted)
                       .child(p.os),
@@ -722,28 +785,33 @@ export class TailscaleController {
                   .when(p.sshEnabled, (el) =>
                     el.child(
                       div()
-                        .px(6)
-                        .py(1)
+                        .flex_none()
+                        .px(8)
+                        .py(2)
                         .rounded(4)
                         .bg(t.ansi2 + "22")
                         .text_size(11)
                         .text_color(t.ansi2)
-                        .child("TS-SSH ON"),
+                        .child("TS-SSH 已开启"),
                     ),
                   ),
               )
-              .child(
-                div()
-                  .text_size(12)
-                  .text_color(t.dim)
-                  .truncate()
-                  .child(`${cmdPrefix} ${target} · ${p.dnsName || p.ipv4} · ${p.online ? p.route : "offline"}`),
+              .when(!open && Boolean(msg), (el) =>
+                el.child(
+                  div()
+                    .w_full()
+                    .min_w(0)
+                    .text_size(12)
+                    .truncate()
+                    .text_color(msg.ok ? t.ansi2 : t.blocked)
+                    .child(msg.text ?? ""),
+                ),
               ),
           )
           .child(
             btn(
               `ts-conn-${p.id}`,
-              "Connect",
+              "连接",
               (_e, cx) =>
                 this.connectTarget(target, p.shortName, cx, {
                   mode: peerMode,
@@ -754,81 +822,86 @@ export class TailscaleController {
             ).flex_none(),
           ),
       )
-      .child(
-        v_flex()
-          .w_full()
-          .pl(18)
-          .gap(8)
-          .child(
-            labeled(
-              "SSH",
-              this.segmented(
-                t,
-                `ts-pmode-${p.id}`,
-                [
-                  ["ssh", "OpenSSH"],
-                  ["tailscale-ssh", "Tailscale SSH"],
-                ],
-                peerMode,
-                (val, cx) => this.savePeerSshMode(p, val, cx),
-              ),
-            ),
-          )
-          .when(Boolean(fields), (el) =>
-            el
-              .child(labeled("User", textInput(fields.user)))
-              .child(
-                labeled(
-                  "Password",
-                  h_flex()
-                    .w_full()
-                    .gap(8)
-                    .items_center()
-                    .child(div().flex_1().min_w(0).child(textInput(fields.pass)))
-                    .child(
-                      btn(`ts-pshow-${p.id}`, fields.showPass ? "Hide" : "Show", (_e, cx) => {
-                        fields.showPass = !fields.showPass;
-                        fields.pass.set_masked(!fields.showPass);
-                        cx.notify();
-                      }).flex_none(),
-                    ),
+      .when(open, (el) =>
+        el.child(
+          v_flex()
+            .w_full()
+            .pl(28)
+            .pr(10)
+            .pt(8)
+            .pb(14)
+            .gap(10)
+            .child(
+              labeled(
+                "SSH",
+                this.segmented(
+                  t,
+                  `ts-pmode-${p.id}`,
+                  [
+                    ["ssh", "OpenSSH"],
+                    ["tailscale-ssh", "TS-SSH"],
+                  ],
+                  peerMode,
+                  (val, cx) => this.savePeerSshMode(p, val, cx),
+                  true,
                 ),
               ),
-          )
-          .child(
-            h_flex()
-              .gap(8)
-              .items_center()
-              .pl(84)
-              .when(Boolean(busy), (el) =>
-                el
-                  .child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900))
-                  .child(div().text_size(12).text_color(t.muted).child(busy === "ping" ? "Pinging…" : "Adding…")),
-              )
-              .when(!busy, (el) =>
-                el
-                  .child(btn(`ts-ping-${p.id}`, "Ping", (_e, cx) => this.pingPeer(p, cx)))
-                  .when(added, (row) =>
-                    row.child(div().px(2).text_size(12).text_color(t.ansi2).child("In Machines")),
-                  )
-                  .when(!added, (row) =>
-                    row.child(btn(`ts-madd-${p.id}`, "Add machine", (_e, cx) => this.addMachine(p, cx))),
+            )
+            .when(Boolean(fields), (row) =>
+              row
+                .child(labeled("用户", textInput(fields.user)))
+                .child(
+                  labeled(
+                    "密码",
+                    h_flex()
+                      .w_full()
+                      .gap(8)
+                      .items_center()
+                      .child(div().flex_1().min_w(0).child(textInput(fields.pass)))
+                      .child(
+                        btn(`ts-pshow-${p.id}`, fields.showPass ? "隐藏" : "显示", (_e, cx) => {
+                          fields.showPass = !fields.showPass;
+                          fields.pass.set_masked(!fields.showPass);
+                          cx.notify();
+                        }).flex_none(),
+                      ),
                   ),
+                ),
+            )
+            .child(
+              h_flex()
+                .gap(8)
+                .items_center()
+                .flex_wrap()
+                .when(Boolean(busy), (row) =>
+                  row
+                    .child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900))
+                    .child(div().text_size(12).text_color(t.muted).child(busy === "ping" ? "正在 Ping…" : "正在添加…")),
+                )
+                .when(!busy, (row) =>
+                  row
+                    .child(btn(`ts-ping-${p.id}`, "探测", (_e, cx) => this.pingPeer(p, cx)))
+                    .when(added, (line) =>
+                      line.child(div().px(2).text_size(12).text_color(t.ansi2).child("已在机器列表")),
+                    )
+                    .when(!added, (line) =>
+                      line.child(btn(`ts-madd-${p.id}`, "添加机器", (_e, cx) => this.addMachine(p, cx))),
+                    ),
+                ),
+            )
+            .when(Boolean(msg), (row) =>
+              row.child(
+                div()
+                  .text_size(12)
+                  .text_color(msg.ok ? t.ansi2 : t.blocked)
+                  .child(msg.text ?? ""),
               ),
-          )
-          .when(Boolean(msg), (el) =>
-            el.child(
-              div()
-                .pl(84)
-                .text_size(12)
-                .text_color(msg?.ok ? t.ansi2 : t.blocked)
-                .child(msg?.text ?? ""),
             ),
-          ),
+        ),
       );
   }
 
-  render(t, cx) {
+  render(t, _cx) {
     const cfg = readTsConfig();
     const st = this.status;
     const connected = Boolean(st?.connected);
@@ -846,235 +919,250 @@ export class TailscaleController {
         p.os.toLowerCase().includes(q)
       );
     });
+    const statusLine = st
+      ? `${backendLabel(st.backendState)} · ${st.tailnet} · ${st.onlineCount}/${allPeers.length} 在线`
+      : this.error
+        ? "无法获取 Tailscale 状态"
+        : "正在读取本机 Tailscale 状态…";
+    const pref = (label, control) =>
+      h_flex()
+        .w_full()
+        .gap(12)
+        .py(6)
+        .items_center()
+        .flex_wrap()
+        .child(div().w(48).flex_none().text_size(12).text_color(t.dim).child(label))
+        .child(control);
+    const field = (state) =>
+      Input.new(state)
+        .h(32)
+        .px(12)
+        .rounded(7)
+        .border_1()
+        .border_color(t.input)
+        .bg(t.background)
+        .text_size(13)
+        .text_color(t.foreground);
 
     return v_flex()
       .w_full()
-      .child(this.view.heading(t, "Tailscale Network"))
-      .child(
-        div()
-          .pb(8)
-          .text_size(12.5)
-          .line_height("18px")
-          .text_color(t.dim)
-          .child("Connect this computer to your Tailnet, configure per-service OpenSSH or Tailscale SSH (auto-selected when enabled), and connect with SSH keys or password."),
-      )
-      .child(
-        this.view.row(
-          t,
-          st?.self ? `${st.self.shortName} (${st.self.ipv4})` : "This computer",
-          st
-            ? `${st.backendState} · Tailnet: ${st.tailnet} · ${st.onlineCount}/${allPeers.length} peers online`
-            : this.loading
-              ? "Reading local Tailscale status…"
-              : "Tailscale status unavailable",
-          h_flex()
-            .gap(8)
-            .items_center()
-            .child(div().w(8).h(8).rounded(4).bg(stateColor))
-            .child(
-              this.view.button(t, "ts-refresh", "Refresh", (_e, cx) => {
-                cx.spawn(async (cx) => {
-                  await this.refresh();
-                  if (typeof this.view.loadMachines === "function") await this.view.loadMachines();
-                  cx.notify();
-                });
-              }),
-            )
-            .when(Boolean(this.busyAction), (el) =>
-              el.child(
-                div()
-                  .px(10)
-                  .py(5)
-                  .text_size(12.5)
-                  .text_color(t.muted)
-                  .child(this.busyAction === "up" ? "Connecting…" : "Disconnecting…"),
-              ),
-            )
-            .when(!this.busyAction && connected, (el) =>
-              el.child(
-                this.view.button(t, "ts-down", "Disconnect", (_e, cx) =>
-                  this.toggleTailscale(false, cx),
-                ),
-              ),
-            )
-            .when(!this.busyAction && !connected, (el) =>
-              el.child(
-                div()
-                  .id("ts-up")
-                  .px(12)
-                  .py(5)
-                  .rounded(7)
-                  .bg(t.accent)
-                  .text_color(t.accent_foreground)
-                  .text_size(13)
-                  .font_semibold()
-                  .cursor_pointer()
-                  .on_click((_e, cx) => this.toggleTailscale(true, cx))
-                  .child("Connect Tailscale"),
-              ),
-            ),
-        ),
-      )
-      .when(Boolean(this.error), (el) =>
-        el.child(div().py(8).text_size(12.5).text_color(t.blocked).child(this.error)),
-      )
-      .when(Boolean(this.notice), (el) =>
-        el.child(div().py(8).text_size(12.5).text_color(t.ansi2).child(this.notice)),
-      )
-      .child(div().h(16))
-      .child(this.view.heading(t, "Connection Preferences"))
-      .child(
-        this.view.row(
-          t,
-          "Fallback SSH command",
-          "Services with Tailscale SSH enabled select Tailscale SSH by default; each service can also be set individually below.",
-          this.segmented(
-            t,
-            "ts-mode",
-            [
-              ["ssh", "OpenSSH (ssh)"],
-              ["tailscale-ssh", "Tailscale SSH"],
-            ],
-            cfg.sshMode,
-            (val, cx) => {
-              writeTsConfig({ sshMode: val });
-              cx.notify();
-            },
-          ),
-        ),
-      )
-      .child(
-        this.view.row(
-          t,
-          "Open remote host in",
-          "Where Herdr opens the remote terminal when you click Connect SSH.",
-          this.segmented(
-            t,
-            "ts-place",
-            [
-              ["tab", "New Tab"],
-              ["right", "Split Right"],
-              ["down", "Split Down"],
-              ["space", "New Space"],
-            ],
-            cfg.openPlace,
-            (val, cx) => {
-              writeTsConfig({ openPlace: val });
-              cx.notify();
-            },
-          ),
-        ),
-      )
-      .child(div().h(18))
+      .gap(4)
+      .child(this.view.heading(t, "Tailscale 网络"))
       .child(
         h_flex()
           .w_full()
+          .gap(12)
+          .px(2)
+          .py(12)
           .items_center()
-          .justify_between()
-          .pb(6)
-          .child(this.view.heading(t, `Remote Services & Hosts (${filteredPeers.length})`))
+          .border_b(1)
+          .border_color(t.border)
+          .child(div().w(8).h(8).flex_none().rounded(4).bg(stateColor))
+          .child(
+            v_flex()
+              .flex_1()
+              .min_w(0)
+              .gap(1)
+              .child(
+                div()
+                  .truncate()
+                  .text_size(14)
+                  .text_color(t.foreground)
+                  .child(st?.self?.shortName || "本机"),
+              )
+              .child(div().truncate().text_size(12).text_color(t.dim).child(statusLine)),
+          )
           .child(
             h_flex()
               .gap(8)
               .items_center()
+              .flex_none()
               .child(
-                Input.new(this.filterInput)
-                  .w(210)
-                  .h(28)
-                  .px(10)
-                  .rounded(7)
-                  .border_1()
-                  .border_color(t.input)
-                  .bg(t.background)
-                  .text_size(12.5)
-                  .text_color(t.foreground),
-              )
-              .child(
-                this.segmented(
-                  t,
-                  "ts-online",
-                  [
-                    ["all", "All"],
-                    ["online", "Online"],
-                  ],
-                  cfg.onlineOnly ? "online" : "all",
-                  (val, cx) => {
-                    writeTsConfig({ onlineOnly: val === "online" });
+                this.view.button(t, "ts-refresh", this.loading ? "刷新中" : "刷新", (_e, cx) => {
+                  cx.spawn(async (cx) => {
+                    await this.refresh(cx);
+                    if (typeof this.view.loadMachines === "function") await this.view.loadMachines();
                     cx.notify();
-                  },
+                  });
+                }),
+              )
+              .when(Boolean(this.busyAction), (el) =>
+                el.child(
+                  div()
+                    .px(10)
+                    .py(5)
+                    .text_size(12.5)
+                    .text_color(t.muted)
+                    .child(this.busyAction === "up" ? "正在连接…" : "正在断开…"),
+                ),
+              )
+              .when(!this.busyAction && connected, (el) =>
+                el.child(this.view.button(t, "ts-down", "断开", (_e, cx) => this.toggleTailscale(false, cx))),
+              )
+              .when(!this.busyAction && !connected, (el) =>
+                el.child(
+                  div()
+                    .id("ts-up")
+                    .px(14)
+                    .py(6)
+                    .rounded(7)
+                    .bg(t.accent)
+                    .text_color(t.accent_foreground)
+                    .text_size(13)
+                    .font_semibold()
+                    .cursor_pointer()
+                    .on_click((_e, cx) => this.toggleTailscale(true, cx))
+                    .child("连接 Tailscale"),
                 ),
               ),
           ),
       )
+      .when(Boolean(this.error), (el) =>
+        el.child(div().py(6).text_size(12.5).text_color(t.blocked).child(this.error)),
+      )
+      .when(Boolean(this.notice), (el) =>
+        el.child(div().py(6).text_size(12.5).text_color(t.ansi2).child(this.notice)),
+      )
+      .child(
+        v_flex()
+          .w_full()
+          .pt(12)
+          .pb(14)
+          .gap(6)
+          .border_b(1)
+          .border_color(t.border)
+          .child(
+            pref(
+              "SSH",
+              this.segmented(
+                t,
+                "ts-mode",
+                [
+                  ["ssh", "OpenSSH"],
+                  ["tailscale-ssh", "TS-SSH"],
+                ],
+                cfg.sshMode,
+                (val, cx) => {
+                  writeTsConfig({ sshMode: val });
+                  cx.notify();
+                },
+                true,
+              ),
+            ),
+          )
+          .child(
+            pref(
+              "位置",
+              this.segmented(
+                t,
+                "ts-place",
+                [
+                  ["tab", "标签"],
+                  ["right", "向右"],
+                  ["down", "向下"],
+                  ["space", "新空间"],
+                ],
+                cfg.openPlace,
+                (val, cx) => {
+                  writeTsConfig({ openPlace: val });
+                  cx.notify();
+                },
+                true,
+              ),
+            ),
+          )
+          .child(
+            div()
+              .pt(8)
+              .text_size(12)
+              .text_color(t.dim)
+              .child("已开启 Tailscale SSH 的主机默认用它。点一行展开账号，点「连接」按这个位置打开终端。"),
+          ),
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .gap(10)
+          .pt(16)
+          .pb(10)
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .text_size(13)
+              .font_semibold()
+              .text_color(t.foreground)
+              .child(`远端主机（${filteredPeers.length}）`),
+          )
+          .child(
+            this.segmented(
+              t,
+              "ts-online",
+              [
+                ["all", "全部"],
+                ["online", "在线"],
+              ],
+              cfg.onlineOnly ? "online" : "all",
+              (val, cx) => {
+                writeTsConfig({ onlineOnly: val === "online" });
+                cx.notify();
+              },
+              true,
+            ),
+          ),
+      )
+      .child(div().w_full().pt(2).pb(8).child(field(this.filterInput).w_full()))
       .when(filteredPeers.length === 0, (el) =>
         el.child(
           div()
-            .py(14)
+            .py(16)
             .text_size(12.5)
             .text_color(t.dim)
             .child(
-              this.loading
-                ? "Loading Tailnet peers…"
-                : "No matching Tailscale peers found.",
+              this.loading || (!st && !this.error)
+                ? "正在加载 Tailnet 设备…"
+                : "没有匹配的 Tailscale 设备。",
             ),
         ),
       )
-      .children(filteredPeers.map((p) => this.renderPeerRow(t, p, cfg)))
-      .child(div().h(18))
-      .child(this.view.heading(t, "Quick Connect Custom Host"))
+      .child(v_flex().w_full().children(filteredPeers.map((p) => this.renderPeerRow(t, p, cfg))))
       .child(
         h_flex()
-          .pt(4)
-          .gap(8)
+          .w_full()
+          .pt(18)
+          .pb(4)
+          .gap(10)
           .flex_wrap()
           .items_center()
-          .child(
-            Input.new(this.customInput)
-              .flex_1()
-              .min_w(180)
-              .h(32)
-              .px(10)
-              .rounded(7)
-              .border_1()
-              .border_color(t.input)
-              .bg(t.background)
-              .text_size(13)
-              .text_color(t.foreground),
-          )
-          .child(
-            Input.new(this.customPassInput)
-              .w(170)
-              .h(32)
-              .px(10)
-              .rounded(7)
-              .border_1()
-              .border_color(t.input)
-              .bg(t.background)
-              .text_size(13)
-              .text_color(t.foreground),
-          )
+          .child(div().w_full().text_size(12).text_color(t.dim).child("其他主机"))
+          .child(field(this.customInput).flex_1().min_w(160))
+          .child(field(this.customPassInput).w(132).flex_none())
           .child(
             this.segmented(
               t,
               "ts-custom-mode",
               [
                 ["ssh", "OpenSSH"],
-                ["tailscale-ssh", "Tailscale SSH"],
+                ["tailscale-ssh", "TS-SSH"],
               ],
               this.customMode,
               (val, cx) => {
                 this.customMode = val;
                 cx.notify();
               },
+              true,
             ),
           )
           .child(
             div()
               .id("ts-custom-connect")
-              .h(32)
-              .px(14)
+              .h(30)
+              .px(12)
               .flex()
               .items_center()
+              .flex_none()
               .rounded(7)
               .bg(t.accent)
               .text_color(t.accent_foreground)
@@ -1082,7 +1170,9 @@ export class TailscaleController {
               .font_semibold()
               .when(!this.customTarget.trim(), (el) => el.opacity(0.4))
               .cursor_pointer()
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
               .on_click((_e, cx) => {
+                cx.stop_propagation();
                 const target = this.customTarget.trim();
                 if (target) {
                   this.connectTarget(target, target.split("@").pop(), cx, {
@@ -1092,7 +1182,7 @@ export class TailscaleController {
                   });
                 }
               })
-              .child("Connect SSH"),
+              .child("连接"),
           ),
       );
   }

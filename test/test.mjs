@@ -639,7 +639,7 @@ console.log("Running herdr-tailscale test suite...");
   assert.equal(forwarding.connectionReady("LocalCommand=echo HERDR_PORT_FORWARD_READY"), false);
 
   const source = fs.readFileSync(path.join(rootDir, "mods/port-forward/panel.js"), "utf8")
-    .replace(/^import .*;\n/gm, "")
+    .replace(/^import .*;\r?\n/gm, "")
     .replace("export class PortForwardController", "return class PortForwardController");
   const store = new Map();
   let live = [];
@@ -814,7 +814,7 @@ class Settings extends View {
     assert.match(patched, /this\.portForward\.refresh\(cx, true\)/);
     assert.match(patched, /this\.portForward\.render\(\)/);
     assert.equal(patchPortForwardSettings(patched), patched, "Repeated patching must not duplicate the tab");
-    new Function(patched.replace(/^import .*;\n/gm, ""));
+    new Function(patched.replace(/^import .*;\r?\n/gm, ""));
   }
   assert.throws(() => patchPortForwardSettings("class ChangedSettings {}"), /Settings 结构已变化/);
   const files = new Map([
@@ -825,7 +825,7 @@ class Settings extends View {
     ["/app/mods/port-forward/forward.js", "forwarding helpers"],
   ]);
   const syncSource = fs.readFileSync(path.join(rootDir, "mods/tailscale/settings-sync.js"), "utf8")
-    .replace(/^import .*;\n/gm, "").replace(/^export /gm, "");
+    .replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, "");
   let writes = 0;
   const notices = [];
   const ensurePatched = new Function("appHome", "readTextFile", "writeTextFile", "patchPortForwardSettings", "notify", `${syncSource}\nreturn ensureSettingsPatched;`)(

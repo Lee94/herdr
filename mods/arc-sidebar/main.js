@@ -120,7 +120,7 @@ function folderLabel(group) {
   const namedSpace = group.spaces.find((s) => s.named && s.name);
   if (namedSpace) return namedSpace.name;
   const raw = String(group.path ?? "").trim();
-  if (!raw || raw === "~") return group.spaces[0]?.name || "Home";
+  if (!raw || raw === "~") return group.spaces[0]?.name || "主目录";
   const base = baseName(raw);
   if (!base || /^[A-Za-z]:$/.test(base)) return group.spaces[0]?.name || raw;
   return base;
@@ -137,7 +137,7 @@ function termLabel(p) {
   const live = (p.title ?? "").trim();
   const pathLike = /^[~/]|^[A-Za-z]:\\/.test(live);
   if (live && live !== prog && !pathLike) return live;
-  return prog || p.mod || "Terminal";
+  return prog || p.mod || "终端";
 }
 
 function glyph(program, size, color) {
@@ -201,7 +201,7 @@ function spaceWorkspaceKey(space, allPanes) {
 
 function openMultiWorkspace(machine, workspace = null, projects = null) {
   openOverlay({
-    mod: "arc-sidebar", kind: "dialog", modal: true, width: 700, height: 760,
+    mod: "arc-sidebar", kind: "dialog", modal: true, width: 640, height: 640,
     props: { mode: "multi-workspace", machine: machine ?? null, workspace, projects },
   });
 }
@@ -423,7 +423,7 @@ async function listDirectoriesOnMachine(targetPath, on) {
       `} '${escaped}'`,
     ].join(" ");
     const r = await exec("powershell", ["-NoProfile", "-Command", ps], { on });
-    if (r.code !== 0) throw new Error((r.stderr || r.stdout || "Cannot read folder").trim());
+    if (r.code !== 0) throw new Error((r.stderr || r.stdout || "无法读取文件夹").trim());
     const parsed = JSON.parse(r.stdout || "{}");
     const dirs = Array.isArray(parsed.dirs) ? parsed.dirs : parsed.dirs ? [parsed.dirs] : [];
     return { path: parsed.path || targetPath, dirs };
@@ -454,7 +454,7 @@ async function listDirectoriesOnMachine(targetPath, on) {
     if (on && String(e).includes("cannot start sh")) return windowsList();
     throw e;
   }
-  if (r.code !== 0) throw new Error((r.stderr || "Directory not found or not accessible").trim());
+  if (r.code !== 0) throw new Error((r.stderr || "找不到目录，或没有访问权限").trim());
   const out = r.stdout ?? "";
   const nl = out.indexOf("\n");
   const resolved = (nl >= 0 ? out.slice(0, nl) : out).trim();
@@ -531,7 +531,7 @@ export default class ArcSidebar extends View {
     this.pathText = this.currentDir;
     this.nameText = "";
 
-    this.pathInput = InputState.new({ value: this.currentDir, placeholder: "Folder path…" });
+    this.pathInput = InputState.new({ value: this.currentDir, placeholder: "文件夹路径…" });
     this.pathInput.on("change", (_e, cx) => {
       this.pathText = this.pathInput.value();
       this.dirError = "";
@@ -549,7 +549,7 @@ export default class ArcSidebar extends View {
     this.pathInput.on("focus", (_e, cx) => { this.pathFocused = true; cx.notify(); });
     this.pathInput.on("blur", (_e, cx) => { this.pathFocused = false; cx.notify(); });
 
-    this.nameInput = InputState.new({ value: "", placeholder: "Custom workspace name (optional)" });
+    this.nameInput = InputState.new({ value: "", placeholder: "工作区名称（可选）" });
     this.nameInput.on("change", (_e, cx) => {
       this.nameText = this.nameInput.value();
       cx.notify();
@@ -596,7 +596,7 @@ export default class ArcSidebar extends View {
   pickNativeFolder(cx) {
     cx.spawn(async (cx) => {
       try {
-        const picked = await pickFolder({ prompt: "Add Workspace" });
+        const picked = await pickFolder({ prompt: "添加工作区" });
         if (picked) {
           this.confirmPicker(picked, cx);
         }
@@ -616,7 +616,7 @@ export default class ArcSidebar extends View {
 
   renderFolderPicker() {
     const t = theme();
-    const machineLabel = this.pickerMachine ?? "This PC";
+    const machineLabel = this.pickerMachine ?? "本机";
     const parent = parentDirOf(this.currentDir);
     const visibleDirs = this.dirs.filter((d) => this.showHidden || !d.startsWith("."));
 
@@ -658,7 +658,7 @@ export default class ArcSidebar extends View {
           .items_center()
           .gap(8)
           .child(svg("mods/workspace-chrome/folder-plus.svg").size(16).text_color(t.accent))
-          .child(div().font_semibold().text_size(14.5).child("Add Workspace"))
+          .child(div().font_semibold().text_size(14.5).child("添加工作区"))
           .child(
             h_flex()
               .px(7)
@@ -676,7 +676,7 @@ export default class ArcSidebar extends View {
           )
           .child(div().flex_1())
           .when(!this.pickerMachine, (el) =>
-            el.child(smallBtn("fp-native", "System Picker…", (_e, cx) => this.pickNativeFolder(cx))),
+            el.child(smallBtn("fp-native", "系统选择…", (_e, cx) => this.pickNativeFolder(cx))),
           )
           .child(div().text_size(11).text_color(t.dim).child("Esc")),
       )
@@ -697,9 +697,9 @@ export default class ArcSidebar extends View {
               .text_size(12.5)
               .text_color(t.foreground),
           )
-          .child(smallBtn("fp-go", "Open", (_e, cx) => this.loadPickerDir(this.pathText.trim() || "~", cx)))
+          .child(smallBtn("fp-go", "打开", (_e, cx) => this.loadPickerDir(this.pathText.trim() || "~", cx)))
           .child(
-            smallBtn("fp-up", "↑ Up", (_e, cx) => {
+            smallBtn("fp-up", "上级", (_e, cx) => {
               if (parent) this.loadPickerDir(parent, cx);
             }),
           )
@@ -707,7 +707,7 @@ export default class ArcSidebar extends View {
           .child(
             smallBtn(
               "fp-hidden",
-              ".files",
+              "隐藏项",
               (_e, cx) => {
                 this.showHidden = !this.showHidden;
                 cx.notify();
@@ -749,7 +749,7 @@ export default class ArcSidebar extends View {
                     .hover((s) => s.bg(t.hover).text_color(t.foreground))
                     .on_click((_e, cx) => this.loadPickerDir(parent, cx))
                     .child(svg("mods/workspace-chrome/folder.svg").size(14).text_color(t.dim))
-                    .child(div().flex_1().child(".. (Parent folder)")),
+                    .child(div().flex_1().child(".. 上级目录")),
                 ),
               )
               .when(this.loadingDir, (el) =>
@@ -761,11 +761,11 @@ export default class ArcSidebar extends View {
                     .text_size(12)
                     .text_color(t.dim)
                     .child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900))
-                    .child(`Loading folders on ${machineLabel}…`),
+                    .child(`正在加载${machineLabel}的文件夹…`),
                 ),
               )
               .when(!this.loadingDir && visibleDirs.length === 0, (el) =>
-                el.child(div().p(10).text_size(12).text_color(t.dim).child("No subdirectories in this folder.")),
+                el.child(div().p(10).text_size(12).text_color(t.dim).child("这个文件夹里没有子目录。")),
               )
               .children(
                 this.loadingDir
@@ -801,7 +801,7 @@ export default class ArcSidebar extends View {
                               cx.stop_propagation();
                               this.confirmPicker(fullPath, cx);
                             })
-                            .child("Select"),
+                            .child("选择"),
                         );
                     }),
               ),
@@ -832,7 +832,7 @@ export default class ArcSidebar extends View {
               .truncate()
               .text_size(11.5)
               .text_color(t.dim)
-              .child(`Target: ${this.pathText.trim() || this.currentDir}`),
+              .child(`目标：${this.pathText.trim() || this.currentDir}`),
           )
           .child(
             h_flex()
@@ -852,7 +852,7 @@ export default class ArcSidebar extends View {
                   .cursor_pointer()
                   .hover((s) => s.bg(t.hover))
                   .on_click(() => closeOverlay(props()?.overlay))
-                  .child("Cancel"),
+                  .child("取消"),
               )
               .child(
                 h_flex()
@@ -868,7 +868,7 @@ export default class ArcSidebar extends View {
                   .cursor_pointer()
                   .hover((s) => s.opacity(0.88))
                   .on_click((_e, cx) => this.confirmPicker(this.pathText.trim() || this.currentDir, cx))
-                  .child("Add Workspace"),
+                  .child("添加工作区"),
               ),
           ),
       );
@@ -893,24 +893,24 @@ export default class ArcSidebar extends View {
     const p = props() ?? {};
     const spaceIds = Array.isArray(p.spaceIds) ? p.spaceIds : p.spaceId ? [p.spaceId] : [];
     const items = [
-      ["New terminal", "plus", "new-terminal"],
-      ["Rename workspace", "square-pen", "rename-workspace"],
+      ["新建终端", "plus", "new-terminal"],
+      ["重命名", "square-pen", "rename-workspace"],
     ];
     if (p.workspace?.kind === "multi") {
-      items.push(["Manage projects", "folder", "manage-projects"]);
-      items.push(["New task worktrees", "git-branch", "multi-worktrees"]);
+      items.push(["管理项目", "folder", "manage-projects"]);
+      items.push(["新建任务工作树", "git-branch", "multi-worktrees"]);
     }
     if (this.gitKind && p.workspace?.kind !== "multi") {
-      items.push(["New worktree", "git-branch", "worktree-new"]);
-      items.push(["Open worktree", "git-branch", "worktree-open"]);
+      items.push(["新建工作树", "git-branch", "worktree-new"]);
+      items.push(["打开工作树", "git-branch", "worktree-open"]);
     }
     if (this.gitKind === "linked" && p.spaceId) {
-      items.push(["Remove worktree", "git-branch", "worktree-remove"]);
+      items.push(["移除工作树", "git-branch", "worktree-remove"]);
     }
     if (spaceIds.length > 0) {
-      items.push(["Close terminals", "minus", "close-terminals"]);
+      items.push(["关闭终端", "minus", "close-terminals"]);
     }
-    items.push(["Remove workspace", "x", "remove-workspace"]);
+    items.push(["移除工作区", "x", "remove-workspace"]);
     return items;
   }
 
@@ -1044,7 +1044,7 @@ export default class ArcSidebar extends View {
 
   initRenameSpace(p, cx) {
     this.renameText = p.value ?? "";
-    this.renameInput = InputState.new({ value: this.renameText, placeholder: "Leave empty to use folder name" });
+    this.renameInput = InputState.new({ value: this.renameText, placeholder: "留空则使用文件夹名" });
     if (this.renameText) {
       this.renameInput.set_selected_range({ start: 0, end: this.renameText.length });
     }
@@ -1110,10 +1110,10 @@ export default class ArcSidebar extends View {
       .child(
         h_flex()
           .items_center()
-          .child(div().flex_1().text_size(15).font_semibold().child("Rename Workspace"))
+          .child(div().flex_1().text_size(15).font_semibold().child("重命名工作区"))
           .child(div().text_size(11).text_color(t.dim).child("Esc")),
       )
-      .child(div().pt(14).pb(6).text_size(11.5).text_color(t.dim).child("Name (leave empty for folder name)"))
+      .child(div().pt(14).pb(6).text_size(11.5).text_color(t.dim).child("名称（留空则使用文件夹名）"))
       .child(
         Input.new(this.renameInput)
           .h(36)
@@ -1130,8 +1130,8 @@ export default class ArcSidebar extends View {
           .pt(18)
           .gap(8)
           .justify_end()
-          .child(button("arc-rn-cancel", "Cancel", false, () => closeOverlay(p.overlay)))
-          .child(button("arc-rn-save", "Save", true, () => this.submitRename())),
+          .child(button("arc-rn-cancel", "取消", false, () => closeOverlay(p.overlay)))
+          .child(button("arc-rn-save", "保存", true, () => this.submitRename())),
       );
   }
 
@@ -1306,11 +1306,10 @@ export default class ArcSidebar extends View {
     const state = this.machineState(machine);
     const mine = allSpaces.filter((s) => (s.machine ?? null) === (machine ?? null));
     const count = groupsOf(machine, savedWorkspaces, mine, allPanes, removedIds, looseIds).length;
-    const sub = state === "loading" ? "Connecting…"
-      : state === "unavailable" ? "Offline"
-      : count === 0 ? "No spaces"
-      : count === 1 ? "1 space"
-      : `${count} spaces`;
+    const sub = state === "loading" ? "连接中…"
+      : state === "unavailable" ? "离线"
+      : count === 0 ? "没有工作区"
+      : `${count} 个工作区`;
     const dot = state === "loading" ? t.working : state === "unavailable" ? t.dim : t.done;
     return { state, sub, dot };
   }
@@ -1321,7 +1320,7 @@ export default class ArcSidebar extends View {
   }
 
   button(machine, on, savedWorkspaces, allSpaces, allPanes, removedIds, looseIds, t) {
-    const label = machine ?? "This PC";
+    const label = machine ?? "本机";
     const remote = machine != null;
     const { state, sub, dot } = this.machineMeta(machine, savedWorkspaces, allSpaces, allPanes, removedIds, looseIds, t);
     return h_flex()
@@ -1390,7 +1389,7 @@ export default class ArcSidebar extends View {
         openOverlay({
           mod: "arc-sidebar",
           kind: "popup",
-          width: 210,
+          width: 248,
           height: 280,
           props: {
             mode: "space-menu",
@@ -1416,7 +1415,7 @@ export default class ArcSidebar extends View {
         .child(`${group.workspace?.projects?.length ?? 0}${group.workspace?.status === "ready" ? "" : " !"}`)))
       .when(Boolean(status), (el) => el.child(div().size(6).rounded(3).flex_none().bg(t[status] ?? t.unknown)))
       .child(div().id(`arc-add-${id}`).size(18).flex_none().flex().items_center().justify_center().rounded(4).text_color(t.dim)
-        .tooltip(`New terminal in ${group.label}`)
+        .tooltip(`在${group.label}中新建终端`)
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => { cx.stop_propagation(); this.addTerminal(group); })
@@ -1455,7 +1454,7 @@ export default class ArcSidebar extends View {
 
   looseSpace(space, t) {
     const on = space.active || focused()?.space === space.id;
-    const label = space.name || "Terminal";
+    const label = space.name || "终端";
     return h_flex()
       .id(`arc-loose-${eid(space.id)}`)
       .h(26)
@@ -1516,7 +1515,7 @@ export default class ArcSidebar extends View {
             .text_color(on ? t.accent_foreground : t.dim)
             .when(on, (el) => el.bg(t.accent))
             .when(!on, (el) => el.hover((s) => s.bg(t.hover).text_color(t.foreground)))
-            .tooltip(`${m ?? "This PC"} · ${sub}`)
+            .tooltip(`${m ?? "本机"} · ${sub}`)
             .on_click((_e, cx) => this.pick(m, cx))
             .child(svg(`mods/workspace-chrome/${remote ? "server" : "monitor"}.svg`).size(16))
             .when(remote, (el) => el.child(
@@ -1537,7 +1536,7 @@ export default class ArcSidebar extends View {
     }
     if (!groups.length && !rows.length) {
       if (layoutState === "loading" || layoutState === "unavailable") {
-        const note = layoutState === "loading" ? "Loading…" : "Unavailable";
+        const note = layoutState === "loading" ? "加载中…" : "不可用";
         rows.push(div().id("arc-empty").h(28).px(8).flex_none().text_size(12).text_color(t.dim).child(note));
       } else {
         rows.push(h_flex().id("arc-empty-terminal").h(28).px(8).flex_none().gap(7).items_center().rounded(7)
@@ -1545,13 +1544,13 @@ export default class ArcSidebar extends View {
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_click(() => this.newTerminal())
           .child(svg("mods/workspace-chrome/plus.svg").size(12))
-          .child("New terminal"));
+          .child("新建终端"));
         rows.push(h_flex().id("arc-empty-new").h(28).px(8).flex_none().gap(7).items_center().rounded(7)
           .text_size(12).text_color(t.dim).cursor_pointer()
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_click(() => this.openNewWorkspace(this.picked))
           .child(svg("mods/workspace-chrome/folder-plus.svg").size(12))
-          .child("New workspace"));
+          .child("新建工作区"));
       }
     }
 
@@ -1566,11 +1565,11 @@ export default class ArcSidebar extends View {
       .child(v_flex().flex_none().px(8).pt(10).gap(5).pb(8).children(this.machineRows(names, savedWorkspaces, allSpaces, allPanes, removedIds, looseIds, t)))
       .child(div().flex_none().h(1).mx(12).bg(t.border))
       .child(h_flex().flex_none().px(12).pt(7).pb(4).items_center().justify_between()
-        .child(div().text_size(10).font_semibold().text_color(t.dim).child("SPACES"))
+        .child(div().text_size(10).font_semibold().text_color(t.dim).child("工作区"))
         .child(h_flex().gap(2).items_center().children([
-          iconButton("arc-new-terminal", "plus", `New terminal on ${this.picked ?? "This PC"}`, () => this.newTerminal()),
-          iconButton("arc-new-space", "folder-plus", `Add workspace on ${this.picked ?? "This PC"}`, () => this.openNewWorkspace(this.picked)),
-          iconButton("arc-new-multi", "git-branch", `New multi-project workspace on ${this.picked ?? "This PC"}`, () => openMultiWorkspace(this.picked)),
+          iconButton("arc-new-terminal", "plus", `在${this.picked ?? "本机"}新建终端`, () => this.newTerminal()),
+          iconButton("arc-new-space", "folder-plus", `在${this.picked ?? "本机"}添加工作区`, () => this.openNewWorkspace(this.picked)),
+          iconButton("arc-new-multi", "git-branch", `在${this.picked ?? "本机"}新建多项目工作区`, () => openMultiWorkspace(this.picked)),
         ])))
       .child(v_flex().flex_1().min_h(0).px(8).pt(2).pb(10).gap(1).overflow_y_scrollbar().mode("always").children(rows));
   }

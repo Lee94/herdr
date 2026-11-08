@@ -8,6 +8,9 @@ import sys
 import uuid
 from pathlib import Path
 
+sys.stdout.reconfigure(encoding="utf-8")
+sys.stderr.reconfigure(encoding="utf-8")
+
 META = ".herdr-workspace.json"
 LOCK = ".herdr-workspace-lock"
 RULES = ("AGENTS.md", "CLAUDE.md")
@@ -16,14 +19,14 @@ RULES = ("AGENTS.md", "CLAUDE.md")
 def git(folder, *args):
     result = subprocess.run(["git", "-C", str(folder), *args], capture_output=True, text=True)
     if result.returncode:
-        raise ValueError((result.stderr or result.stdout).strip() or "Git command failed")
+        raise ValueError((result.stderr or result.stdout).strip() or "Git 命令失败")
     return result.stdout.strip()
 
 
 def absolute(value):
     expanded = os.path.expanduser(value)
     if not Path(expanded).is_absolute():
-        raise ValueError("Use an absolute path or ~/path: " + value)
+        raise ValueError("请使用绝对路径或 ~/path：" + value)
     return Path(os.path.abspath(expanded))
 
 
@@ -47,22 +50,22 @@ def save(ws):
 def load(request):
     root = absolute(request["rootPath"])
     if root.is_symlink() or not root.is_dir():
-        raise ValueError("Workspace root is missing or is a symlink")
+        raise ValueError("工作区根目录不存在，或它本身是软链接")
     root = root.resolve(strict=True)
     meta = root / META
     if meta.is_symlink():
-        raise ValueError("Workspace metadata must not be a symlink")
+        raise ValueError("工作区元数据不能是软链接")
     ws = json.loads(meta.read_text(encoding="utf-8"))
     if ws.get("kind") != "multi" or not ws.get("id") or (request["action"] != "import" and ws["id"] != request["id"]) or Path(ws["rootPath"]) != root:
-        raise ValueError("Workspace identity does not match its directory")
+        raise ValueError("工作区身份与目录不匹配")
     aliases = set()
     for project in ws["projects"]:
         alias = project["alias"]
         if not alias_valid(alias) or alias.casefold() in aliases or Path(project["path"]) != root / alias:
-            raise ValueError("Invalid project path in workspace metadata")
+            raise ValueError("工作区元数据中的项目路径无效")
         aliases.add(alias.casefold())
         if project.get("type") != ("symlink" if ws["mode"] == "link" else "worktree"):
-            raise ValueError("Invalid project type in workspace metadata")
+            raise ValueError("工作区元数据中的项目类型无效")
     ws["machine"] = request.get("machine")
     return ws
 
@@ -72,25 +75,25 @@ def digest(text):
 
 
 def instructions(ws):
-    lines = ["# Workspace: " + ws["name"], "", "This file is managed by Herdr. Edit descriptions in the workspace dialog.", ""]
+    lines = ["# 工作区：" + ws["name"], "", "本文件由 Herdr 管理。请在工作区对话框中编辑说明。", ""]
     if ws.get("description"):
         lines.extend([ws["description"], ""])
-    lines.append("Projects:")
+    lines.append("项目：")
     for project in ws["projects"]:
         if project["status"] != "ready":
-            lines.append("- " + project["alias"] + ": NOT AVAILABLE. Do not modify until workspace setup succeeds.")
+            lines.append("- " + project["alias"] + "：尚未就绪。工作区创建成功之前不要修改。")
             continue
-        detail = "- " + project["alias"] + ": ./" + project["alias"] + "; actual path: " + project["realPath"]
+        detail = "- " + project["alias"] + "：./" + project["alias"] + "；实际路径：" + project["realPath"]
         if project.get("description"):
-            detail += "; purpose: " + project["description"]
+            detail += "；用途：" + project["description"]
         if project.get("branch"):
-            detail += "; branch: " + project["branch"]
+            detail += "；分支：" + project["branch"]
         lines.append(detail)
-    lines.extend(["", "Before modifying a project, read and follow its own applicable instruction files, including when entering through a symlink.", "Run Git commands inside each Git project separately. Non-Git folders have no Git operations."])
+    lines.extend(["", "修改某个项目之前，请先读取并遵循该项目自身适用的指令文件；通过软链接进入时也同样如此。", "Git 命令应在各个 Git 项目目录内分别执行。非 Git 文件夹没有 Git 操作。"])
     if ws["mode"] == "link":
-        lines.append("Project entries are symlinks. Changes through them directly modify the original projects; they are not isolated copies.")
+        lines.append("项目条目是软链接。通过它们修改会直接修改原项目，它们不是隔离副本。")
     else:
-        lines.append("Modify the worktrees inside this workspace, not their original source checkouts.")
+        lines.append("请修改本工作区中的工作树，不要修改它们的原始检出目录。")
     return "\n".join(lines) + "\n"
 
 
@@ -101,10 +104,10 @@ def write_rules(ws, strict=True):
         dest = root / name
         if os.path.lexists(dest):
             if dest.is_symlink() or not dest.is_file() or digest(dest.read_text(encoding="utf-8")) != ws.get("ruleHashes", {}).get(name):
-                message = name + " was changed outside Herdr; preserve your edits before regenerating it"
+                message = name + " 在 Herdr 之外被修改；重新生成前请先处理这些编辑"
                 if strict:
                     raise ValueError(message)
-                ws["warning"] = message + ". Instruction files were kept; review their project list before using the workspace."
+                ws["warning"] = message + "。指令文件已保留，使用前请核对其中的项目列表。"
                 save(ws)
                 return
     ws.pop("warning", None)
@@ -125,28 +128,28 @@ def verify(project):
     dest = Path(project["path"])
     if project["type"] == "symlink":
         if not dest.is_symlink() or os.readlink(dest) != project["realPath"]:
-            raise ValueError("Project entry is no longer the expected symlink")
+            raise ValueError("项目条目已不再是预期的软链接")
         if not dest.is_dir() or str(dest.resolve()) != project["realPath"]:
-            raise ValueError("Symlink target is missing or has moved")
+            raise ValueError("软链接目标不存在或已移动")
     else:
         if dest.is_symlink() or not dest.is_dir():
-            raise ValueError("Worktree directory is missing or has been replaced")
+            raise ValueError("工作树目录不存在或已被替换")
         if str(Path(git(dest, "rev-parse", "--show-toplevel")).resolve()) != str(dest.resolve()) or common_dir(dest) != project["commonDir"]:
-            raise ValueError("Project entry is not the expected repository worktree")
+            raise ValueError("项目条目不是预期仓库的工作树")
         registered = git(dest, "worktree", "list", "--porcelain", "-z").split("\0")
         if "worktree " + str(dest.resolve()) not in registered:
-            raise ValueError("Directory is not a registered worktree")
+            raise ValueError("目录不是已注册的工作树")
 
 
 def prepare(request):
     name = str(request.get("name", "")).strip()
     if not name:
-        raise ValueError("Workspace name is required")
+        raise ValueError("需要工作区名称")
     mode = request.get("mode")
     if mode not in ("link", "worktree"):
-        raise ValueError("Choose symlinks or worktrees")
+        raise ValueError("请选择链接目录或工作树")
     if not request.get("projects"):
-        raise ValueError("Add at least one project")
+        raise ValueError("请至少添加一个项目")
     ws_id = uuid.uuid4().hex
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", name).strip("-")[:48] or "workspace"
     storage = absolute(request.get("storagePath") or "~/.local/share/herdr/workspaces").resolve()
@@ -157,16 +160,16 @@ def prepare(request):
     for item in request["projects"]:
         alias = str(item.get("alias", "")).strip()
         if not alias_valid(alias) or alias.casefold() in aliases:
-            raise ValueError("Invalid, reserved or duplicate project alias: " + alias)
+            raise ValueError("项目别名无效、保留或重复：" + alias)
         aliases.add(alias.casefold())
         source_text = str(item.get("sourcePath", "")).strip()
         if not source_text:
-            raise ValueError("Source folder is required for " + alias)
+            raise ValueError("需要源目录：" + alias)
         source = absolute(source_text).resolve(strict=True)
         if not source.is_dir():
-            raise ValueError("Source is not a directory: " + str(source))
+            raise ValueError("源路径不是目录：" + str(source))
         if root == source or source in root.parents:
-            raise ValueError("Workspace storage cannot be inside a linked project")
+            raise ValueError("工作区存放目录不能位于被链接的项目内")
         project = {"alias": alias, "description": str(item.get("description", "")).strip(), "sourcePath": str(source), "realPath": str(source) if mode == "link" else str(root / alias), "path": str(root / alias), "type": "symlink" if mode == "link" else "worktree", "status": "pending", "error": "", "owned": False}
         source_key = str(source)
         if mode == "worktree":
@@ -177,20 +180,20 @@ def prepare(request):
             branch = str(item.get("branch") or request.get("branch", "")).strip()
             git(top, "check-ref-format", "--branch", branch)
             if branch.startswith("-"):
-                raise ValueError("Branch name cannot start with '-'")
+                raise ValueError("分支名不能以 - 开头")
             existing = bool(item.get("existingBranch"))
             base = str(item.get("base") or "HEAD").strip()
             git(top, "rev-parse", "--verify", "--end-of-options", ("refs/heads/" + branch if existing else base) + "^{commit}")
             if not existing:
                 refs = git(top, "for-each-ref", "--format=%(refname)", "refs/heads/" + branch).splitlines()
                 if "refs/heads/" + branch in refs:
-                    raise ValueError("Branch already exists; select 'Use existing branch': " + branch)
+                    raise ValueError("分支已存在；请选择「已有分支」：" + branch)
             checked_out = git(top, "worktree", "list", "--porcelain", "-z").split("\0")
             if "branch refs/heads/" + branch in checked_out:
-                raise ValueError("Branch is already checked out in another worktree: " + branch)
+                raise ValueError("分支已被其他工作树检出：" + branch)
             project.update({"branch": branch, "base": base, "existingBranch": existing})
         if source_key in sources:
-            raise ValueError("Project repository or directory was added twice: " + str(source))
+            raise ValueError("项目仓库或目录被重复添加：" + str(source))
         sources.add(source_key)
         projects.append(project)
     storage.mkdir(parents=True, exist_ok=True)
@@ -202,7 +205,7 @@ def prepare(request):
 
 def apply(ws):
     if ws.get("status") == "cleaning":
-        raise ValueError("Workspace cleanup has started; finish cleanup before opening it")
+        raise ValueError("工作区清理已开始；请先完成清理再打开")
     for project in ws["projects"]:
         try:
             dest = Path(project["path"])
@@ -210,10 +213,10 @@ def apply(ws):
                 verify(project)
             elif os.path.lexists(dest):
                 if project["status"] != "creating":
-                    raise ValueError("Project path already exists; it will not be overwritten")
+                    raise ValueError("项目路径已存在，不会覆盖")
                 verify(project)
                 if project["type"] == "worktree" and git(dest, "symbolic-ref", "--short", "HEAD") != project["branch"]:
-                    raise ValueError("Interrupted worktree creation has a different branch")
+                    raise ValueError("中断的工作树创建使用了不同的分支")
                 project["owned"] = True
             else:
                 project["status"] = "creating"
@@ -221,7 +224,7 @@ def apply(ws):
                 if project["type"] == "symlink":
                     source = Path(project["realPath"])
                     if not source.is_dir() or str(source.resolve()) != project["realPath"]:
-                        raise ValueError("Source directory is missing or has moved")
+                        raise ValueError("源目录不存在或已移动")
                     os.symlink(project["realPath"], dest, target_is_directory=True)
                 elif project["existingBranch"]:
                     git(project["sourcePath"], "worktree", "add", "--", str(dest), project["branch"])
@@ -258,25 +261,25 @@ def inspect(ws):
 
 def repair_link(ws, request):
     if ws["mode"] != "link" or ws.get("status") == "cleaning":
-        raise ValueError("Only an active symlink workspace can repair project links")
+        raise ValueError("只有正在使用的链接工作区可以修复项目链接")
     project = next((p for p in ws["projects"] if p["alias"] == request.get("alias")), None)
     if not project:
-        raise ValueError("Project not found")
+        raise ValueError("找不到项目")
     source_text = str(request.get("sourcePath", "")).strip()
     if not source_text:
-        raise ValueError("Source folder is required")
+        raise ValueError("需要源目录")
     source = absolute(source_text).resolve(strict=True)
     if not source.is_dir():
-        raise ValueError("Source is not a directory")
+        raise ValueError("源路径不是目录")
     root = Path(ws["rootPath"])
     if source == root or source in root.parents or root in source.parents:
-        raise ValueError("A linked project and the workspace root cannot contain each other")
+        raise ValueError("链接的项目和工作区根目录不能互相包含")
     if any(p is not project and p["realPath"] == str(source) for p in ws["projects"]):
-        raise ValueError("Project directory was added twice")
+        raise ValueError("项目目录被重复添加")
     dest = Path(project["path"])
     if os.path.lexists(dest):
         if not project.get("owned") or not dest.is_symlink() or os.readlink(dest) not in (project["realPath"], str(source)):
-            raise ValueError("Project entry was replaced; it will not be overwritten")
+            raise ValueError("项目条目已被替换，不会覆盖")
     tmp = root / (META + ".link-" + uuid.uuid4().hex)
     try:
         os.symlink(str(source), tmp, target_is_directory=True)
@@ -296,24 +299,24 @@ def cleanup(ws):
     allowed = {META, LOCK, *RULES, *(p["alias"] for p in ws["projects"])}
     extra = [p.name for p in root.iterdir() if p.name not in allowed]
     if extra:
-        raise ValueError("Workspace contains additional files; preserve them before cleanup: " + ", ".join(extra))
+        raise ValueError("清理前请先处理工作区中的额外文件：" + ", ".join(extra))
     for name in RULES:
         rule = root / name
         if os.path.lexists(rule) and (rule.is_symlink() or not rule.is_file() or digest(rule.read_text(encoding="utf-8")) != ws.get("ruleHashes", {}).get(name)):
-            raise ValueError("Preserve externally edited " + name + " before cleanup")
+            raise ValueError("清理前请先处理外部编辑的 " + name)
     for project in ws["projects"]:
         dest = Path(project["path"])
         if not os.path.lexists(dest):
             continue
         if not project.get("owned"):
-            raise ValueError("Project path was not recorded as created by this workspace: " + project["alias"] + ". If creation was interrupted, run Retry setup first.")
+            raise ValueError("项目路径没有记录为由本工作区创建：" + project["alias"] + "。如果创建被中断，请先重试。")
         if project["type"] == "symlink":
             if not dest.is_symlink() or os.readlink(dest) != project["realPath"]:
-                raise ValueError("Project symlink has been replaced: " + project["alias"])
+                raise ValueError("项目软链接已被替换：" + project["alias"])
         else:
             verify(project)
             if git(dest, "status", "--porcelain", "--untracked-files=all"):
-                raise ValueError("Worktree has uncommitted or untracked files: " + project["alias"])
+                raise ValueError("工作树有未提交或未跟踪的文件：" + project["alias"])
     ws["status"] = "cleaning"
     save(ws)
     for project in ws["projects"]:
@@ -339,7 +342,7 @@ def main(request):
     root = Path(ws["rootPath"])
     lock = root / LOCK
     if lock.is_symlink() or (lock.exists() and not lock.is_file()):
-        raise ValueError("Workspace lock was replaced: " + str(lock))
+        raise ValueError("工作区锁已被替换：" + str(lock))
     handle = lock.open("a+b")
     try:
         if os.name == "nt":
@@ -354,7 +357,7 @@ def main(request):
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         handle.close()
-        raise ValueError("Another operation is using this workspace; retry after it finishes")
+        raise ValueError("另一个操作正在使用这个工作区；请结束后重试")
     try:
         ws = load(request)
         if request["action"] == "apply":
@@ -365,10 +368,10 @@ def main(request):
             return repair_link(ws, request)
         if request["action"] == "update":
             if ws.get("status") == "cleaning":
-                raise ValueError("Finish workspace cleanup before editing")
+                raise ValueError("请先完成工作区清理再编辑")
             name = str(request.get("name", "")).strip()
             if not name:
-                raise ValueError("Workspace name is required")
+                raise ValueError("需要工作区名称")
             ws["name"] = name
             ws["description"] = str(request.get("description", "")).strip()
             purposes = request.get("purposes", {})
@@ -387,9 +390,9 @@ def main(request):
                 root.rmdir()
             except OSError:
                 save(ws)
-                raise ValueError("The workspace directory could not be removed. Its metadata was preserved; check for additional files and retry cleanup.")
+                raise ValueError("工作区目录无法删除。元数据已保留；请检查额外文件后重试清理。")
             return result
-        raise ValueError("Unknown workspace action")
+        raise ValueError("未知的工作区操作")
     finally:
         handle.close()
 

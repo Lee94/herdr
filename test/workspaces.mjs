@@ -44,11 +44,11 @@ try {
   const prepare = (extra = {}) => operate("prepare", { name: "Payment $(touch nope)", mode: "link", storagePath, projects, ...extra });
 
   for (const alias of ["..", ".", "AGENTS.md", "claude.MD", ".herdr-workspace.json", "a/b", "a\\b", "CON", "bad\nname"]) {
-    await assert.rejects(() => prepare({ projects: [project(frontend, alias)] }), /alias/i);
+    await assert.rejects(() => prepare({ projects: [project(frontend, alias)] }), /别名/);
   }
-  await assert.rejects(() => prepare({ projects: [project(frontend, "same"), project(backend, "SAME")] }), /alias/i);
-  await assert.rejects(() => prepare({ storagePath: path.join(frontend, "tasks") }), /inside a linked project/);
-  await assert.rejects(() => prepare({ projects: [project("relative-folder", "web")] }), /absolute path/);
+  await assert.rejects(() => prepare({ projects: [project(frontend, "same"), project(backend, "SAME")] }), /别名/);
+  await assert.rejects(() => prepare({ storagePath: path.join(frontend, "tasks") }), /不能位于被链接的项目/);
+  await assert.rejects(() => prepare({ projects: [project("relative-folder", "web")] }), /绝对路径/);
 
   let linked = await prepare();
   assert.equal(linked.status, "incomplete");
@@ -61,15 +61,15 @@ try {
   fs.writeFileSync(path.join(linked.projects[0].path, "file.txt"), "edited through link\n");
   assert.equal(fs.readFileSync(path.join(frontend, "file.txt"), "utf8"), "edited through link\n");
   const rules = fs.readFileSync(path.join(linked.rootPath, "AGENTS.md"), "utf8");
-  assert.match(rules, /directly modify the original/);
-  assert.match(rules, /own applicable instruction files/);
+  assert.match(rules, /会直接修改原项目/);
+  assert.match(rules, /自身适用的指令文件/);
   assert.equal(rules, fs.readFileSync(path.join(linked.rootPath, "CLAUDE.md"), "utf8"));
 
   linked = await operate("update", { ...linked, name: "New name", description: "Task context", purposes: { frontend: "Web UI" } });
   assert.match(fs.readFileSync(path.join(linked.rootPath, "CLAUDE.md"), "utf8"), /New name[\s\S]*Task context[\s\S]*Web UI/);
   assert.equal(read(linked).name, "New name");
   assert.deepEqual(agentArguments({ run: ["claude"] }, linked), ["claude", "--add-dir", ...linked.projects.map((p) => p.realPath)]);
-  assert.throws(() => agentArguments({ run: ["unknown-agent"] }, linked), /permissions/);
+  assert.throws(() => agentArguments({ run: ["unknown-agent"] }, linked), /访问权限/);
   const persisted = { ...linked, spaceIds: ["space-1"] };
   assert.equal(workspaceForSpace({ id: "space-1" }, [persisted], "/elsewhere").id, linked.id);
   assert.equal(workspaceForSpace({ id: "space-2" }, [persisted], linked.rootPath).id, linked.id);
@@ -82,7 +82,7 @@ try {
   linked = await operate("inspect", linked);
   assert.equal(linked.status, "incomplete");
   assert.equal(linked.projects[0].status, "failed");
-  await assert.rejects(() => operate("repair-link", { ...linked, alias: "frontend", sourcePath: "" }), /required/);
+  await assert.rejects(() => operate("repair-link", { ...linked, alias: "frontend", sourcePath: "" }), /需要源目录/);
   linked = await operate("repair-link", { ...linked, alias: "frontend", sourcePath: frontend + " moved" });
   assert.equal(linked.status, "ready");
   assert.equal(fs.realpathSync(linked.projects[0].path), frontend + " moved");
@@ -95,7 +95,7 @@ try {
   fs.appendFileSync(changedRule, "User notes\n");
   linked = await operate("inspect", linked);
   assert.equal(linked.status, "ready");
-  assert.match(linked.warning, /kept/);
+  assert.match(linked.warning, /已保留/);
   assert.match(fs.readFileSync(changedRule, "utf8"), /User notes/);
   const reopened = await operate("import", { rootPath: linked.rootPath });
   assert.equal(reopened.id, linked.id);
@@ -103,19 +103,19 @@ try {
   fs.symlinkSync(storagePath, storageAlias);
   assert.equal((await operate("import", { rootPath: path.join(storageAlias, path.basename(linked.rootPath)) })).id, linked.id);
   fs.unlinkSync(storageAlias);
-  await assert.rejects(() => operate("update", { ...linked, name: "Refused edit" }), /changed outside Herdr/);
+  await assert.rejects(() => operate("update", { ...linked, name: "Refused edit" }), /在 Herdr 之外被修改/);
   assert.equal(read(linked).name, "New name");
-  await assert.rejects(() => operate("cleanup", linked), /externally edited/);
+  await assert.rejects(() => operate("cleanup", linked), /外部编辑/);
   fs.writeFileSync(changedRule, fs.readFileSync(path.join(linked.rootPath, "AGENTS.md")));
 
   const extra = path.join(linked.rootPath, "user-notes.txt");
   fs.writeFileSync(extra, "keep me");
-  await assert.rejects(() => operate("cleanup", linked), /additional files/);
+  await assert.rejects(() => operate("cleanup", linked), /额外文件/);
   fs.unlinkSync(extra);
   const replaced = linked.projects[0];
   fs.unlinkSync(replaced.path);
   fs.mkdirSync(replaced.path);
-  await assert.rejects(() => operate("cleanup", linked), /replaced/);
+  await assert.rejects(() => operate("cleanup", linked), /已被替换/);
   fs.rmdirSync(replaced.path);
   fs.symlinkSync(replaced.realPath, replaced.path);
   await operate("cleanup", linked);
@@ -123,8 +123,8 @@ try {
   assert.equal(fs.readFileSync(path.join(frontend, "file.txt"), "utf8"), "edited through link\n");
   console.log("Symlink workspaces: real edits, permissions, rules, identity, recovery and safe cleanup passed.");
 
-  await assert.rejects(() => prepare({ mode: "worktree", branch: "main", projects: projects.map((p) => ({ ...p, existingBranch: true })) }), /already checked out/);
-  await assert.rejects(() => prepare({ mode: "worktree", branch: "task", projects: [project(frontend, "a"), project(frontend, "b")] }), /added twice/);
+  await assert.rejects(() => prepare({ mode: "worktree", branch: "main", projects: projects.map((p) => ({ ...p, existingBranch: true })) }), /已被其他工作树检出/);
+  await assert.rejects(() => prepare({ mode: "worktree", branch: "task", projects: [project(frontend, "a"), project(frontend, "b")] }), /重复添加/);
   let task = await prepare({ mode: "worktree", branch: "payment-v2" });
   task = await operate("apply", task);
   assert.equal(task.status, "ready", JSON.stringify(task.projects));
@@ -135,7 +135,7 @@ try {
   }
   assert.deepEqual(agentArguments({ run: ["another-agent", "--flag"] }, task), ["another-agent", "--flag"]);
   fs.writeFileSync(path.join(task.projects[0].path, "untracked.txt"), "preserve\n");
-  await assert.rejects(() => operate("cleanup", task), /uncommitted or untracked/);
+  await assert.rejects(() => operate("cleanup", task), /未提交或未跟踪/);
   assert.equal(fs.existsSync(task.projects[1].path), true);
   fs.unlinkSync(path.join(task.projects[0].path, "untracked.txt"));
   await operate("cleanup", task);
@@ -157,8 +157,8 @@ try {
   assert.equal(partial.status, "incomplete");
   assert.equal(partial.projects[0].status, "failed");
   assert.equal(partial.projects[1].status, "ready");
-  assert.match(fs.readFileSync(path.join(partial.rootPath, "AGENTS.md"), "utf8"), /frontend: NOT AVAILABLE/);
-  await assert.rejects(() => operate("cleanup", partial), /not recorded as created/);
+  assert.match(fs.readFileSync(path.join(partial.rootPath, "AGENTS.md"), "utf8"), /frontend：尚未就绪/);
+  await assert.rejects(() => operate("cleanup", partial), /没有记录为由本工作区创建/);
   fs.unlinkSync(path.join(occupied, "keep.txt"));
   fs.rmdirSync(occupied);
   partial = await operate("apply", partial);
@@ -192,7 +192,7 @@ try {
   const failFinalRemove = `import json, sys\nfrom pathlib import Path\noriginal_rmdir = Path.rmdir\nworkspace_root = json.loads(sys.argv[1])["rootPath"]\ndef fail_rmdir(folder):\n    if str(folder) == workspace_root:\n        raise OSError("simulated directory removal failure")\n    return original_rmdir(folder)\nPath.rmdir = fail_rmdir\n${workspaceBackend}`;
   const failure = await exec("python3", ["-I", "-c", failFinalRemove, JSON.stringify({ ...cleanupFailure, action: "cleanup" })]);
   assert.equal(failure.code, 1);
-  assert.match(JSON.parse(failure.stdout).error, /metadata was preserved/);
+  assert.match(JSON.parse(failure.stdout).error, /元数据已保留/);
   assert.equal(read(cleanupFailure).status, "cleaning");
   await operate("cleanup", cleanupFailure);
   assert.equal(fs.existsSync(cleanupFailure.rootPath), false);
@@ -288,7 +288,7 @@ try {
   find(restoredUi.render(), "multi-cleanup").handlers.click();
   find(restoredUi.render(), "multi-cleanup").handlers.click();
   await drain();
-  assert.match(restoredUi.error, /Close this workspace/);
+  assert.match(restoredUi.error, /请先关闭这个工作区/);
   assert.equal(fs.existsSync(uiLinked.rootPath), true);
   activeTerminals = false;
   find(restoredUi.render(), "multi-clone").handlers.click();

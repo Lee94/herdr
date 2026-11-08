@@ -18,7 +18,7 @@ export default class TailscaleMod extends View {
     this.machineList = [];
     this.ts = new TailscaleController(this, cx);
     cx.spawn(async (cx) => {
-      await Promise.all([this.ts.refresh(), this.loadMachines(), ensureSettingsPatched(cx)]);
+      await Promise.all([this.ts.refresh(cx), this.loadMachines(), ensureSettingsPatched(cx)]);
       try {
         openSettingsSync();
       } catch {
@@ -47,7 +47,7 @@ export default class TailscaleMod extends View {
       .text_size(12)
       .font_semibold()
       .text_color(t.dim)
-      .child(text.toUpperCase());
+      .child(text);
   }
 
   row(t, title, about, control) {
