@@ -51,6 +51,16 @@ export function workspaceForSpace(space, workspaces, folder) {
     ?? candidates.find((ws) => workspaceContainsPath(ws, folder));
 }
 
+// The folders a new worktree copy of a multi-folder workspace (the sidebar's
+// "新建工作树") starts with: the same repositories, each from the base branch its
+// worktree started from. A workspace of links records none, so those start
+// from the repository's default.
+export function worktreeCopy(workspace) {
+  return (workspace?.projects ?? []).filter((project) => project?.sourcePath).map((project) => ({
+    alias: project.alias, sourcePath: project.sourcePath, ...(project.base ? { base: project.base } : {}),
+  }));
+}
+
 export function agentArguments(agent, workspace) {
   const argv = [...agent.run];
   if (workspace.mode !== "link") return argv;
@@ -63,16 +73,58 @@ export function agentArguments(agent, workspace) {
   return argv;
 }
 
+// The base-branch dropdown of a new worktree: local branches, then each remote's
+// (origin first, then the rest by name, so a fork's `upstream` has its own group).
+// `repos` are inspectRepo results. With several, `count` says how many of them
+// have a branch, and `current` / `tracking` how many have it checked out or as
+// the current branch's upstream. A group lists at most `limit` branches; `more`
+// is how many a narrower query would show.
+export function branchMenu(repos, query = "", limit = 100) {
+  const entries = new Map();
+  for (const repo of repos) {
+    for (const ref of repo?.refs ?? []) {
+      const key = `${ref.kind}:${ref.name}`;
+      let entry = entries.get(key);
+      if (!entry) {
+        entry = {
+          name: ref.name, kind: ref.kind, remote: ref.kind === "remote" ? (ref.remote || ref.name.split("/")[0]) : "",
+          at: 0, count: 0, current: 0, tracking: 0,
+        };
+        entries.set(key, entry);
+      }
+      entry.count += 1;
+      entry.at = Math.max(entry.at, ref.at || 0);
+      if (ref.kind === "local" && ref.name === repo.current) entry.current += 1;
+      if (ref.kind === "remote" && ref.name === repo.upstream) entry.tracking += 1;
+    }
+  }
+  const needle = String(query ?? "").trim().toLowerCase();
+  // First what every repository has checked out or tracks, then what more of them have, then the newest.
+  const pinned = (entry) => (entry.current === repos.length || entry.tracking === repos.length ? 1 : 0);
+  const list = [...entries.values()]
+    .filter((entry) => !needle || entry.name.toLowerCase().includes(needle))
+    .sort((a, b) => pinned(b) - pinned(a) || b.count - a.count || b.at - a.at || a.name.localeCompare(b.name));
+  const remotes = [...new Set(list.filter((entry) => entry.kind === "remote").map((entry) => entry.remote))]
+    .sort((a, b) => Number(b === "origin") - Number(a === "origin") || a.localeCompare(b));
+  const groups = [
+    { key: "local", title: "本地分支", entries: list.filter((entry) => entry.kind === "local") },
+    ...remotes.map((remote) => ({
+      key: `remote:${remote}`, title: `远端 ${remote}`,
+      entries: list.filter((entry) => entry.kind === "remote" && entry.remote === remote),
+    })),
+  ];
+  return groups.filter((group) => group.entries.length).map((group) => ({
+    ...group, entries: group.entries.slice(0, limit), more: Math.max(0, group.entries.length - limit),
+  }));
+}
+
 const branchSlug = (branch) => branch.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "worktree";
 
 export function createGitClient(exec, localHome = "") {
-  const git = async (cwd, args, on, timeout) => {
-    const result = await exec("git", args, { cwd, on, ...(timeout === undefined ? {} : { timeout }) });
-    return { ok: result.code === 0, out: String(result.stdout ?? "").trim(), err: String(result.stderr ?? result.stdout ?? "").trim() };
-  };
-
+  const homes = new Map();
   const home = async (on) => {
     if (!on && localHome) return String(localHome).replace(/\\/g, "/");
+    if (homes.has(on ?? null)) return homes.get(on ?? null);
     let result;
     try { result = await exec("sh", ["-c", 'printf %s "$HOME"'], { on }); } catch {}
     if (!result || result.code !== 0 || !String(result.stdout ?? "").trim()) {
@@ -80,7 +132,16 @@ export function createGitClient(exec, localHome = "") {
     }
     const value = String(result?.stdout ?? "").trim();
     if (!result || result.code !== 0 || !value) throw new Error("找不到这台机器的主目录。");
-    return value.replace(/\\/g, "/");
+    homes.set(on ?? null, value.replace(/\\/g, "/"));
+    return homes.get(on ?? null);
+  };
+
+  // A working directory is not run through a shell, so "~/x" (an older saved folder) is spelled out.
+  const git = async (cwd, args, on, timeout) => {
+    const text = String(cwd ?? "");
+    const dir = text === "~" || text.startsWith("~/") ? `${await home(on)}${text.slice(1)}` : cwd;
+    const result = await exec("git", args, { cwd: dir, on, ...(timeout === undefined ? {} : { timeout }) });
+    return { ok: result.code === 0, out: String(result.stdout ?? "").trim(), err: String(result.stderr ?? result.stdout ?? "").trim() };
   };
 
   const repoInfo = async (folder, on) => {
@@ -104,18 +165,24 @@ export function createGitClient(exec, localHome = "") {
   const baseRefs = async (info, on) => {
     const listed = await git(info.top, ["for-each-ref", "--format=%(refname)%09%(upstream:short)%09%(committerdate:unix)", "refs/heads", "refs/remotes"], on);
     if (!listed.ok) return [];
+    // A remote's name can hold a "/", so the longest one a ref starts with owns it.
+    const remotes = await git(info.top, ["remote"], on);
+    const remoteNames = (remotes.ok ? remotes.out.split("\n") : []).map((name) => name.trim()).filter(Boolean)
+      .sort((a, b) => b.length - a.length);
     const refs = [];
     for (const line of listed.out.split("\n").filter(Boolean)) {
       const [refname, , at] = line.split("\t");
       let name = refname;
       let kind = "local";
+      let remote = "";
       if (refname.startsWith("refs/heads/")) name = refname.slice("refs/heads/".length);
       else if (refname.startsWith("refs/remotes/")) {
         name = refname.slice("refs/remotes/".length);
         kind = "remote";
         if (name.endsWith("/HEAD")) continue;
+        remote = remoteNames.find((candidate) => name.startsWith(`${candidate}/`)) ?? name.split("/")[0];
       } else continue;
-      refs.push({ name, kind, at: Number(at) || 0 });
+      refs.push({ name, kind, remote, at: Number(at) || 0 });
     }
     refs.sort((a, b) => b.at - a.at);
     return refs;
