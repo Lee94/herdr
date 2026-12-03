@@ -164,7 +164,9 @@ export class BranchSelect {
   }
 
   // `width`: the trigger's width in pixels, or null to fill the row.
-  render(width = null) {
+  // `anchor`: the menu's corner on the trigger; "bottom_right" opens it upward,
+  // "top_right" downward.
+  render(width = null, anchor = "bottom_right") {
     const t = theme();
     const value = this.opts.value();
     const label = this.label(value);
@@ -179,8 +181,7 @@ export class BranchSelect {
       .child(loading
         ? svg(ICONS.spinner).size(12).flex_none().text_color(t.working).spin(900)
         : svg(ICONS.chevron).size(14).flex_none().text_color(t.dim));
-    // The field sits at the bottom of the window, so the list opens upward over the folders.
-    return this.popover(t, trigger, "bottom_right", value);
+    return this.popover(t, trigger, anchor, value);
   }
 
   // A small trigger inside a folder's tag. `label` is the branch shown, `tone`

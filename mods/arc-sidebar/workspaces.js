@@ -51,6 +51,16 @@ export function workspaceForSpace(space, workspaces, folder) {
     ?? candidates.find((ws) => workspaceContainsPath(ws, folder));
 }
 
+// The folders a new worktree copy of a multi-folder workspace (the sidebar's
+// "新建工作树") starts with: the same repositories, each from the base branch its
+// worktree started from. A workspace of links records none, so those start
+// from the repository's default.
+export function worktreeCopy(workspace) {
+  return (workspace?.projects ?? []).filter((project) => project?.sourcePath).map((project) => ({
+    alias: project.alias, sourcePath: project.sourcePath, ...(project.base ? { base: project.base } : {}),
+  }));
+}
+
 export function agentArguments(agent, workspace) {
   const argv = [...agent.run];
   if (workspace.mode !== "link") return argv;

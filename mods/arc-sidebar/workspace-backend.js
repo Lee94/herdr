@@ -13,7 +13,12 @@ sys.stderr.reconfigure(encoding="utf-8")
 
 META = ".herdr-workspace.json"
 LOCK = ".herdr-workspace-lock"
-RULES = ("AGENTS.md", "CLAUDE.md")
+RULES = ("CLAUDE.md", "AGENTS.md")
+# The text is in CLAUDE.md and AGENTS.md is a link to it, so the two never
+# hold two copies. Where no link can be made (Windows without that right),
+# AGENTS.md is a file that imports CLAUDE.md instead. Workspaces made before
+# 2026-12-04 have it the other way round; write_rules turns them over.
+AGENTS_IMPORT = "@CLAUDE.md\n"
 
 
 def git(folder, *args):
@@ -91,32 +96,88 @@ def instructions(ws):
     lines.extend(["", "修改某个项目之前，请先读取并遵循该项目自身适用的指令文件；通过软链接进入时也同样如此。", "Git 命令应在各个 Git 项目目录内分别执行。非 Git 文件夹没有 Git 操作。"])
     if ws["mode"] == "link":
         lines.append("项目条目是软链接。通过它们修改会直接修改原项目，它们不是隔离副本。")
+        stay = "项目条目指向原始检出目录，切换分支会同时改变原项目，以及其他正在使用它的终端。"
     else:
         lines.append("请修改本工作区中的工作树，不要修改它们的原始检出目录。")
+        stay = "各项目须保持在上面列出的分支上。"
+    # Herdr owns the folders and the branch each one is on: an agent that moves
+    # them leaves the workspace's record and the sidebar pointing elsewhere.
+    lines.extend([
+        "",
+        "## 禁止的操作",
+        "",
+        "本工作区的目录结构和各项目所在的分支由 Herdr 管理。在本工作区中不要执行以下操作：",
+        "",
+        "- 切换分支或检出其他提交，例如 git switch、git checkout <分支或提交>、git checkout -b。" + stay,
+        "- 新建、移动或删除工作树，例如 git worktree add、git worktree move、git worktree remove；也不要使用 Agent 工具自带的新建工作树功能。",
+        "- 重命名或删除各项目当前所在的分支。",
+        "- 在工作区根目录中新建、删除或替换项目条目，或修改 " + META + "。",
+        "",
+        "用 git restore 或 git checkout -- <文件> 恢复文件不受此限制。",
+        "这些限制优先于各项目自身指令文件中的相应要求（例如要求开始工作前先新建分支或工作树）。",
+        "任务确实需要上述操作时，先停下来向用户说明；需要新的工作树或其他文件夹时，请用户在 Herdr 侧边栏中操作。",
+    ])
     return "\n".join(lines) + "\n"
+
+
+# A rule file as Herdr last left it, or missing.
+def rule_intact(ws, name):
+    dest = Path(ws["rootPath"]) / name
+    if not os.path.lexists(dest):
+        return True
+    if dest.is_symlink():
+        # The second pair is the link older workspaces have, CLAUDE.md to AGENTS.md.
+        return (name, os.readlink(dest)) in (("AGENTS.md", "CLAUDE.md"), ("CLAUDE.md", "AGENTS.md"))
+    return dest.is_file() and digest(dest.read_text(encoding="utf-8")) == ws.get("ruleHashes", {}).get(name)
+
+
+# Puts a file in place of whatever is at dest, a link included: opening a
+# link to write would write into the file it points to.
+def replace_file(dest, text):
+    tmp = dest.parent / (META + ".rule-" + uuid.uuid4().hex)
+    try:
+        with tmp.open("x", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
+        os.replace(tmp, dest)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
 
 
 def write_rules(ws, strict=True):
     root = Path(ws["rootPath"])
-    text = instructions(ws)
     for name in RULES:
-        dest = root / name
-        if os.path.lexists(dest):
-            if dest.is_symlink() or not dest.is_file() or digest(dest.read_text(encoding="utf-8")) != ws.get("ruleHashes", {}).get(name):
-                message = name + " 在 Herdr 之外被修改；重新生成前请先处理这些编辑"
-                if strict:
-                    raise ValueError(message)
-                ws["warning"] = message + "。指令文件已保留，使用前请核对其中的项目列表。"
-                save(ws)
-                return
+        if not rule_intact(ws, name):
+            message = name + " 在 Herdr 之外被修改；重新生成前请先处理这些编辑"
+            if strict:
+                raise ValueError(message)
+            ws["warning"] = message + "。指令文件已保留，使用前请核对其中的项目列表。"
+            save(ws)
+            return
     ws.pop("warning", None)
-    for name in RULES:
-        dest = root / name
-        mode = "w" if os.path.lexists(dest) else "x"
-        with dest.open(mode, encoding="utf-8", newline="\n") as stream:
-            stream.write(text)
-        ws.setdefault("ruleHashes", {})[name] = digest(text)
-        save(ws)
+    hashes = ws.setdefault("ruleHashes", {})
+    text = instructions(ws)
+    # In an older workspace CLAUDE.md is a link to AGENTS.md, or a file that
+    # imports it, and AGENTS.md still holds its text (and its hash) until the
+    # link below replaces it.
+    replace_file(root / "CLAUDE.md", text)
+    hashes["CLAUDE.md"] = digest(text)
+    save(ws)
+    agents = root / "AGENTS.md"
+    if agents.is_symlink():
+        return
+    tmp = root / (META + ".rule-" + uuid.uuid4().hex)
+    try:
+        os.symlink("CLAUDE.md", tmp)
+        os.replace(tmp, agents)
+        hashes.pop("AGENTS.md", None)
+    except OSError:
+        replace_file(agents, AGENTS_IMPORT)
+        hashes["AGENTS.md"] = digest(AGENTS_IMPORT)
+    finally:
+        if tmp.is_symlink():
+            tmp.unlink()
+    save(ws)
 
 
 def common_dir(folder):
@@ -153,6 +214,62 @@ def default_base(top):
     return "HEAD"
 
 
+# One folder of a workspace, checked but not made yet. aliases and sources
+# hold those taken already (casefolded aliases; real paths or Git common dirs).
+def new_project(item, root, mode, branch, aliases, sources):
+    alias = str(item.get("alias", "")).strip()
+    if not alias_valid(alias) or alias.casefold() in aliases:
+        raise ValueError("项目别名无效、保留或重复：" + alias)
+    source_text = str(item.get("sourcePath", "")).strip()
+    if not source_text:
+        raise ValueError("需要源目录：" + alias)
+    source = absolute(source_text).resolve(strict=True)
+    if not source.is_dir():
+        raise ValueError("源路径不是目录：" + str(source))
+    if root == source or source in root.parents:
+        raise ValueError("工作区存放目录不能位于被链接的项目内")
+    if root in source.parents:
+        raise ValueError("不能把工作区里的文件夹再加入工作区：" + str(source))
+    project = {"alias": alias, "sourcePath": str(source), "realPath": str(source) if mode == "link" else str(root / alias), "path": str(root / alias), "type": "symlink" if mode == "link" else "worktree", "status": "pending", "error": "", "owned": False}
+    source_key = str(source)
+    if mode == "worktree":
+        try:
+            top = Path(git(source, "rev-parse", "--show-toplevel")).resolve()
+        except ValueError:
+            raise ValueError(alias + " 不是 Git 仓库，无法新建 worktree：" + str(source))
+        project["sourcePath"] = str(top)
+        project["commonDir"] = common_dir(top)
+        source_key = project["commonDir"]
+        branch = str(item.get("branch") or branch or "").strip()
+        git(top, "check-ref-format", "--branch", branch)
+        if branch.startswith("-"):
+            raise ValueError("分支名不能以 - 开头")
+        refs = git(top, "for-each-ref", "--format=%(refname)", "refs/heads/" + branch).splitlines()
+        # Not said either way: a branch that exists already is checked out.
+        existing = ("refs/heads/" + branch) in refs if item.get("existingBranch") is None else bool(item.get("existingBranch"))
+        # A project's own base (the "多个目录" side sends one per folder) comes before one said for the whole request.
+        base = str(item.get("base") or default_base(top)).strip()
+        try:
+            git(top, "rev-parse", "--verify", "--end-of-options", ("refs/heads/" + branch if existing else base) + "^{commit}")
+        except ValueError:
+            raise ValueError(alias + " 没有分支 " + (branch if existing else base))
+        if not existing and "refs/heads/" + branch in refs:
+            raise ValueError("分支已存在：" + branch)
+        checked_out = git(top, "worktree", "list", "--porcelain", "-z").split("\0")
+        if "branch refs/heads/" + branch in checked_out:
+            raise ValueError("分支已被其他工作树检出：" + branch)
+        project.update({"branch": branch, "base": base, "existingBranch": existing})
+    if source_key in sources:
+        raise ValueError("项目仓库或目录被重复添加：" + str(source))
+    aliases.add(alias.casefold())
+    sources.add(source_key)
+    return project
+
+
+def source_key(project):
+    return project.get("commonDir") if project["type"] == "worktree" else project["realPath"]
+
+
 def prepare(request):
     name = str(request.get("name", "")).strip()
     if not name:
@@ -166,58 +283,15 @@ def prepare(request):
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", name).strip("-")[:48] or "workspace"
     storage = absolute(request.get("storagePath") or "~/.local/share/herdr/workspaces").resolve()
     root = storage / (slug + "-" + ws_id[:12])
-    projects = []
+    branch = str(request.get("branch", "")).strip()
     aliases = set()
     sources = set()
-    for item in request["projects"]:
-        alias = str(item.get("alias", "")).strip()
-        if not alias_valid(alias) or alias.casefold() in aliases:
-            raise ValueError("项目别名无效、保留或重复：" + alias)
-        aliases.add(alias.casefold())
-        source_text = str(item.get("sourcePath", "")).strip()
-        if not source_text:
-            raise ValueError("需要源目录：" + alias)
-        source = absolute(source_text).resolve(strict=True)
-        if not source.is_dir():
-            raise ValueError("源路径不是目录：" + str(source))
-        if root == source or source in root.parents:
-            raise ValueError("工作区存放目录不能位于被链接的项目内")
-        project = {"alias": alias, "sourcePath": str(source), "realPath": str(source) if mode == "link" else str(root / alias), "path": str(root / alias), "type": "symlink" if mode == "link" else "worktree", "status": "pending", "error": "", "owned": False}
-        source_key = str(source)
-        if mode == "worktree":
-            try:
-                top = Path(git(source, "rev-parse", "--show-toplevel")).resolve()
-            except ValueError:
-                raise ValueError(alias + " 不是 Git 仓库，无法新建 worktree：" + str(source))
-            project["sourcePath"] = str(top)
-            project["commonDir"] = common_dir(top)
-            source_key = project["commonDir"]
-            branch = str(item.get("branch") or request.get("branch", "")).strip()
-            git(top, "check-ref-format", "--branch", branch)
-            if branch.startswith("-"):
-                raise ValueError("分支名不能以 - 开头")
-            refs = git(top, "for-each-ref", "--format=%(refname)", "refs/heads/" + branch).splitlines()
-            # Not said either way: a branch that exists already is checked out.
-            existing = ("refs/heads/" + branch) in refs if item.get("existingBranch") is None else bool(item.get("existingBranch"))
-            # A project's own base (the "多个目录" side sends one per folder) comes before one said for the whole request.
-            base = str(item.get("base") or request.get("base") or default_base(top)).strip()
-            try:
-                git(top, "rev-parse", "--verify", "--end-of-options", ("refs/heads/" + branch if existing else base) + "^{commit}")
-            except ValueError:
-                raise ValueError(alias + " 没有分支 " + (branch if existing else base))
-            if not existing and "refs/heads/" + branch in refs:
-                raise ValueError("分支已存在：" + branch)
-            checked_out = git(top, "worktree", "list", "--porcelain", "-z").split("\0")
-            if "branch refs/heads/" + branch in checked_out:
-                raise ValueError("分支已被其他工作树检出：" + branch)
-            project.update({"branch": branch, "base": base, "existingBranch": existing})
-        if source_key in sources:
-            raise ValueError("项目仓库或目录被重复添加：" + str(source))
-        sources.add(source_key)
-        projects.append(project)
+    projects = [new_project({**item, "base": item.get("base") or request.get("base")}, root, mode, branch, aliases, sources) for item in request["projects"]]
     storage.mkdir(parents=True, exist_ok=True)
     root.mkdir(mode=0o700)
     ws = {"id": ws_id, "kind": "multi", "key": "multi:" + ws_id, "name": name, "machine": request.get("machine"), "mode": mode, "rootPath": str(root), "path": str(root), "projects": projects, "status": "incomplete", "ruleHashes": {}}
+    if mode == "worktree":
+        ws["branch"] = branch
     save(ws)
     return ws
 
@@ -313,6 +387,59 @@ def repair_link(ws, request):
     return ws
 
 
+# Folders added to a workspace that exists: links, or worktrees on the
+# workspace's branch (each from its repository's default base unless one is said).
+def add_projects(ws, request):
+    if ws.get("status") == "cleaning":
+        raise ValueError("请先完成工作区清理再编辑")
+    if not request.get("projects"):
+        raise ValueError("请至少勾选一个文件夹")
+    root = Path(ws["rootPath"])
+    branch = str(request.get("branch") or ws.get("branch") or next((p.get("branch") for p in ws["projects"] if p.get("branch")), "")).strip()
+    if ws["mode"] == "worktree" and not branch:
+        raise ValueError("这个工作区没有记录分支名，无法新建 worktree")
+    aliases = {p["alias"].casefold() for p in ws["projects"]}
+    sources = {source_key(p) for p in ws["projects"]}
+    added = [new_project(item, root, ws["mode"], branch, aliases, sources) for item in request["projects"]]
+    for project in added:
+        if os.path.lexists(project["path"]):
+            raise ValueError("工作区里已有 " + project["alias"] + "，不会覆盖")
+    if ws["mode"] == "worktree":
+        ws["branch"] = branch
+    ws["projects"].extend(added)
+    save(ws)
+    return apply(ws)
+
+
+# Takes a folder out of a workspace: its link, or its worktree (the branch
+# stays). A worktree with changes or files Git does not track is kept.
+def remove_project(ws, request):
+    if ws.get("status") == "cleaning":
+        raise ValueError("请先完成工作区清理再编辑")
+    project = next((p for p in ws["projects"] if p["alias"] == request.get("alias")), None)
+    if not project:
+        raise ValueError("找不到文件夹：" + str(request.get("alias", "")))
+    alias = project["alias"]
+    dest = Path(project["path"])
+    if os.path.lexists(dest):
+        if not project.get("owned"):
+            raise ValueError(alias + " 的目录没有记录为由本工作区创建，不会删除。如果创建被中断，请先重试。")
+        if project["type"] == "symlink":
+            if not dest.is_symlink() or os.readlink(dest) != project["realPath"]:
+                raise ValueError(alias + " 的软链接已被替换，不会删除")
+            dest.unlink()
+        else:
+            verify(project)
+            if git(dest, "status", "--porcelain", "--untracked-files=all"):
+                raise ValueError(alias + " 的工作树有未提交或未跟踪的文件，请先处理")
+            git(project["sourcePath"], "worktree", "remove", "--", str(dest))
+    ws["projects"].remove(project)
+    ws["status"] = "ready" if all(p["status"] == "ready" for p in ws["projects"]) else "incomplete"
+    save(ws)
+    write_rules(ws, strict=False)
+    return ws
+
+
 def cleanup(ws):
     root = Path(ws["rootPath"])
     allowed = {META, LOCK, *RULES, *(p["alias"] for p in ws["projects"])}
@@ -320,8 +447,7 @@ def cleanup(ws):
     if extra:
         raise ValueError("清理前请先处理工作区中的额外文件：" + ", ".join(extra))
     for name in RULES:
-        rule = root / name
-        if os.path.lexists(rule) and (rule.is_symlink() or not rule.is_file() or digest(rule.read_text(encoding="utf-8")) != ws.get("ruleHashes", {}).get(name)):
+        if not rule_intact(ws, name):
             raise ValueError("清理前请先处理外部编辑的 " + name)
     for project in ws["projects"]:
         dest = Path(project["path"])
@@ -347,9 +473,10 @@ def cleanup(ws):
                 git(project["sourcePath"], "worktree", "remove", "--", str(dest))
         project.update({"status": "removed", "owned": False, "error": ""})
         save(ws)
+    # lexists: once CLAUDE.md is gone, the AGENTS.md link to it no longer "exists".
     for name in RULES:
         rule = root / name
-        if rule.exists():
+        if os.path.lexists(rule):
             rule.unlink()
     return {"deleted": True, "id": ws["id"], "rootPath": str(root)}
 
@@ -385,6 +512,10 @@ def main(request):
             return inspect(ws)
         if request["action"] == "repair-link":
             return repair_link(ws, request)
+        if request["action"] == "add-projects":
+            return add_projects(ws, request)
+        if request["action"] == "remove-project":
+            return remove_project(ws, request)
         if request["action"] == "update":
             if ws.get("status") == "cleaning":
                 raise ValueError("请先完成工作区清理再编辑")

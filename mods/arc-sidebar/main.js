@@ -21,14 +21,16 @@ import {
   layout,
   nextCommand,
   checking,
+  notify,
 } from "herdr";
 import { MultiWorkspace } from "./multi-workspace.js";
-import { createGitClient, workspaceForSpace, workspaceContainsPath } from "./workspaces.js";
+import { agentArguments, createGitClient, workspaceForSpace, workspaceContainsPath, worktreeCopy } from "./workspaces.js";
 import { normFolder } from "./folder-picker.js";
 import { FolderPicker, rememberFolder } from "./picker-view.js";
 import { BranchSelect, worktreeSwitch } from "./branch-select.js";
 import { moveTo, orderBy } from "./order.js";
 import { AgentMenu, openAgentMenu } from "./agent-menu.js";
+import { busyNote, dialogButton, dialogFooter, dialogHeader, fieldBox } from "./dialog-kit.js";
 
 const WORKSPACES_KEY = "arc.workspaces";
 const REMOVED_SPACES_KEY = "arc.removedSpaces";
@@ -47,6 +49,7 @@ function find(node, id) {
   return null;
 }
 
+const sidebarWidth = () => find(layout(), "sidebar")?.size?.px ?? 268;
 const narrow = () => (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
 const eid = (s) => String(s ?? "local").replace(/[^a-zA-Z0-9_-]/g, "_");
 
@@ -221,16 +224,20 @@ function spaceWorkspaceKey(space, allPanes) {
   return workspaceForSpace(space, readWorkspaces(), folder)?.key ?? normFolder(space.machine, folder);
 }
 
-// An existing multi-folder workspace opens its manager; without one this is the
-// "新建工作区" window on its "多个目录" side (projects: a task copy of another one).
-function openMultiWorkspace(machine, workspace = null, projects = null) {
+// An existing multi-folder workspace opens its manager (or with `adding`, the
+// window that adds folders to it); without one this is the "新建工作区" window on
+// its "多个目录" side (projects: a task copy of another one).
+function openMultiWorkspace(machine, workspace = null, projects = null, { adding = false } = {}) {
   if (!workspace) {
     openWorkspaceDialog(machine, { kind: "multi", projects });
     return;
   }
+  // The manager is as tall as its folders need, so a short list does not leave
+  // it half empty; adding folders needs room for the picker.
+  const rows = Math.max(3, workspace.projects?.length ?? 0);
   openOverlay({
-    mod: "arc-sidebar", kind: "dialog", modal: true, width: 640, height: 640,
-    props: { mode: "multi-workspace", machine: machine ?? null, workspace },
+    mod: "arc-sidebar", kind: "dialog", modal: true, width: 640, height: adding ? 640 : Math.min(640, 252 + rows * 33),
+    props: { mode: "multi-workspace", machine: machine ?? null, workspace, adding },
   });
 }
 
@@ -238,7 +245,7 @@ function openMultiWorkspace(machine, workspace = null, projects = null) {
 // or several folders combined.
 function openWorkspaceDialog(machine, { kind = "single", projects = null } = {}) {
   openOverlay({
-    mod: "arc-sidebar", kind: "dialog", modal: true, width: 640, height: 640,
+    mod: "arc-sidebar", kind: "dialog", modal: true, width: 640, height: 720,
     props: { mode: "new-workspace", machine: machine ?? null, kind, projects },
   });
 }
@@ -248,9 +255,21 @@ function openWorkspaceDialog(machine, { kind = "single", projects = null } = {})
 // workspace folder ({ machine, key, path, customName, spaceId: one of its open
 // spaces or null }), or without `key` a space of its own on `machine`. The
 // dropdown is another copy of the mod, so this only touches shared state; the
-// sidebar unfolds the folder when the new terminal takes focus.
+// sidebar unfolds the folder when the new terminal takes focus. In a
+// multi-folder workspace of links, Claude Code is also given the linked folders
+// (agentArguments); another agent is refused there, with a notification.
 function startTerminal(target, agent = null) {
   const machine = target?.machine ?? null;
+  const multi = target?.key == null ? null
+    : readWorkspaces().find((w) => w.kind === "multi" && (w.machine ?? null) === machine && w.key === target.key);
+  if (agent && multi) {
+    try {
+      agent = { ...agent, run: agentArguments(agent, multi) };
+    } catch (error) {
+      notify({ title: `无法在${multi.name || "多项目工作区"}中启动 ${agent.name}`, body: String(error?.message ?? error), level: "warning" });
+      return;
+    }
+  }
   if (target?.key == null) {
     const pending = shared(PENDING_LOOSE_KEY);
     if (!pending || (pending.machine ?? null) !== machine) {
@@ -277,14 +296,21 @@ function startTerminal(target, agent = null) {
 function multiStore() {
   return {
     save: saveMultiWorkspace,
-    pending: (ws) => selectWorkspace(ws.machine, wsScopeKey(ws.machine, ws.key)),
     remove: (ws) => removeSavedWorkspace(ws.machine, ws.key),
+    // The manager and the window that adds folders open each other, each at its own size.
+    openAdding: (ws) => openMultiWorkspace(ws.machine, ws, null, { adding: true }),
+    openManager: (ws) => openMultiWorkspace(ws.machine, ws),
     recents: (machine) => workspaceFolders(machine),
-    hasTerminals: (ws) => spaces().some((space) => {
+    // Terminals in the workspace, or with `project` only those inside that folder
+    // (by its path in the workspace or the folder it stands for).
+    hasTerminals: (ws, project = null) => spaces().some((space) => {
       if ((space.machine ?? null) !== (ws.machine ?? null)) return false;
-      if (workspaceForSpace(space, [ws], spaceFolder(space, panes()))) return true;
+      const inside = project
+        ? (cwd) => [project.path, project.realPath].some((root) => root && workspaceContainsPath({ rootPath: root }, cwd))
+        : (cwd) => workspaceContainsPath(ws, cwd);
+      if (!project && workspaceForSpace(space, [ws], spaceFolder(space, panes()))) return true;
       const tabs = new Set((space.tabs ?? []).map((tab) => tab.id));
-      return panes().some((pane) => tabs.has(pane.tab) && workspaceContainsPath(ws, pane.cwd));
+      return panes().some((pane) => tabs.has(pane.tab) && inside(pane.cwd));
     }),
   };
 }
@@ -603,41 +629,14 @@ export default class ArcSidebar extends View {
       .bg(t.popover)
       .text_color(t.foreground)
       .text_size(13)
-      .child(
-        h_flex()
-          .flex_none()
-          .px(16)
-          .pt(14)
-          .pb(10)
-          .gap(8)
-          .items_center()
-          .border_b_1()
-          .border_color(t.border)
-          .child(svg("mods/workspace-chrome/folder-plus.svg").size(16).text_color(t.accent))
-          .child(div().font_semibold().text_size(14.5).child(created ? "多项目工作区" : "新建工作区"))
-          .child(
-            h_flex()
-              .px(7)
-              .py(2)
-              .gap(5)
-              .items_center()
-              .rounded(5)
-              .bg(t.raised)
-              .border_1()
-              .border_color(t.border)
-              .text_size(11)
-              .text_color(t.muted)
-              .child(svg(`mods/workspace-chrome/${this.pickerMachine ? "server" : "monitor"}.svg`).size(11))
-              .child(this.pickerMachine ?? "本机"),
-          )
-          .child(div().flex_1())
-          .when(!created, (el) => el.child(
-            h_flex().p(2).gap(2).items_center().rounded(8).bg(t.surface).border_1().border_color(t.border)
-              .child(segment("single", "单个目录", "一个文件夹，或从它新建的 worktree"))
-              .child(segment("multi", "多个目录", "把几个项目放进一个工作区：链接原目录，或各建一个 worktree")),
-          ))
-          .child(div().text_size(11).text_color(t.dim).child("Esc")),
-      )
+      .child(dialogHeader({
+        icon: created ? "mods/workspace-chrome/layers.svg" : "mods/workspace-chrome/folder-plus.svg",
+        title: created ? (this.multi.adding ? "添加文件夹" : "多项目工作区") : "新建工作区",
+        machine: this.pickerMachine,
+        extra: created ? null : h_flex().p(2).gap(2).items_center().rounded(8).bg(t.surface).border_1().border_color(t.border)
+          .child(segment("single", "单个目录", "一个文件夹，或从它新建的 worktree"))
+          .child(segment("multi", "多个目录", "把几个项目放进一个工作区：链接原目录，或各建一个 worktree")),
+      }))
       .child(v_flex().flex_1().min_h(0)
         .child(this.kind === "multi" ? this.multi.render() : this.renderFolderPicker()));
   }
@@ -828,36 +827,14 @@ export default class ArcSidebar extends View {
     const busy = this.creating;
     const canAdd = !busy && Boolean(selected || this.picker.text.trim()) && !(this.worktreeMode && this.gitInfo === null);
 
-    const fieldInput = (state) =>
-      Input.new(state)
-        .w_full()
-        .h(30)
-        .px(10)
-        .items_center()
-        .rounded(7)
-        .border_1()
-        .border_color(t.input)
-        .bg(t.background)
-        .text_size(13)
-        .text_color(t.foreground);
-
+    // Where the worktree comes from, in the footer's left part.
     const gitLine = () => {
-      if (this.gitLoading) {
-        return h_flex()
-          .gap(8)
-          .items_center()
-          .text_size(11.5)
-          .text_color(t.dim)
-          .child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900))
-          .child("正在读取 Git 信息…");
-      }
-      if (this.gitError) return div().text_size(11.5).text_color(t.blocked).child(this.gitError);
-      if (this.gitInfo === null) return div().text_size(11.5).text_color(t.blocked).child("所选文件夹不是 Git 仓库，无法新建 worktree。");
-      if (!this.gitInfo) return div().text_size(11.5).text_color(t.dim).child("在上方选择一个 Git 仓库。");
-      return div()
-        .text_size(11.5)
-        .text_color(t.dim)
-        .child(`从 ${this.gitInfo.name} 新建（当前分支 ${this.gitInfo.current ?? "detached"}），放在 ~/.herdr/worktrees`);
+      if (this.gitLoading) return busyNote("正在读取 Git 信息…");
+      const note = (text, color) => div().min_w(0).truncate().text_size(11.5).text_color(color).child(text);
+      if (this.gitError) return note(this.gitError, t.blocked);
+      if (this.gitInfo === null) return note("所选文件夹不是 Git 仓库，无法新建 worktree。", t.blocked);
+      if (!this.gitInfo) return note("在列表里选择一个 Git 仓库。", t.dim);
+      return note(`从 ${this.gitInfo.name} 新建（当前分支 ${this.gitInfo.current ?? "detached"}），放在 ~/.herdr/worktrees`, t.dim);
     };
 
     // The "新建工作区" window draws the title, the machine and Esc above this.
@@ -865,103 +842,49 @@ export default class ArcSidebar extends View {
       .id("arc-folder-picker")
       .size_full()
       .min_h(0)
-      .p(16)
-      .gap(10)
       .bg(t.popover)
       .text_color(t.foreground)
       .text_size(13)
-      // The name and the worktree switch first, as on the "多个目录" side.
       .child(
-        h_flex()
-          .flex_none()
-          .gap(8)
-          .items_center()
+        v_flex()
+          .flex_1()
+          .min_h(0)
+          .p(16)
+          .gap(10)
+          // The name and the worktree switch first, as on the "多个目录" side; the branch under them.
           .child(
             h_flex()
-              .flex_1()
-              .child(
-                Input.new(this.nameInput)
-                  .w_full()
-                  .h(32)
-                  .px(10)
-                  .items_center()
-                  .rounded(7)
-                  .border_1()
-                  .border_color(this.nameFocused ? t.accent : t.input)
-                  .bg(t.background)
-                  .text_size(13)
-                  .text_color(t.foreground),
-              ),
+              .flex_none()
+              .gap(8)
+              .items_center()
+              .child(fieldBox(this.nameInput, { focused: this.nameFocused }).flex_1().min_w(0))
+              .child(worktreeSwitch("fp-worktree", this.worktreeMode, (on, cx) => this.setWorktreeMode(on, cx), {
+                disabled: busy,
+                tip: "开启后从所选 Git 仓库新建一个 worktree，放在 ~/.herdr/worktrees；关闭时直接用所选文件夹",
+              })),
           )
-          .child(worktreeSwitch("fp-worktree", this.worktreeMode, (on, cx) => this.setWorktreeMode(on, cx), {
-            disabled: busy,
-            tip: "开启后从所选 Git 仓库新建一个 worktree，放在 ~/.herdr/worktrees；关闭时直接用所选文件夹",
-          })),
-      )
-      .child(this.picker.renderSearch())
-      .child(this.picker.renderList())
-      .when(this.worktreeMode, (el) =>
-        el.child(
-          v_flex()
-            .flex_none()
-            .gap(8)
-            .p(10)
-            .rounded(8)
-            .border_1()
-            .border_color(t.border)
-            .bg(t.surface)
-            .child(
+          .when(this.worktreeMode, (el) =>
+            el.child(
               h_flex()
+                .flex_none()
                 .gap(8)
                 .items_center()
-                .child(h_flex().flex_1().child(fieldInput(this.wtBranch)))
-                .child(h_flex().flex_none().w(240).child(this.baseSelect.render(240))),
-            )
-            .child(gitLine()),
-        ),
-      )
-      .when(Boolean(this.dirError), (el) =>
-        el.child(div().flex_none().px(2).text_size(12).text_color(t.blocked).child(this.dirError)),
-      )
-      .child(
-        h_flex()
-          .flex_none()
-          .items_center()
-          .gap(14)
-          .child(div().flex_1())
-          .child(
-            h_flex()
-              .id("fp-cancel")
-              .h(30)
-              .px(12)
-              .items_center()
-              .rounded(7)
-              .border_1()
-              .border_color(t.input)
-              .bg(t.raised)
-              .text_size(12.5)
-              .text_color(t.foreground)
-              .cursor_pointer()
-              .hover((s) => s.bg(t.hover))
-              .on_click(() => closeOverlay(props()?.overlay))
-              .child("取消"),
+                .child(fieldBox(this.wtBranch, { icon: "mods/workspace-chrome/git-branch.svg" }).flex_1().min_w(0))
+                // Up here the branch list opens downward.
+                .child(h_flex().flex_none().w(220).child(this.baseSelect.render(220, "top_right"))),
+            ),
           )
-          .child(
-            h_flex()
-              .id("fp-confirm")
-              .h(30)
-              .px(14)
-              .items_center()
-              .rounded(7)
-              .bg(t.solid)
-              .text_size(12.5)
-              .font_medium()
-              .text_color(t.solid_foreground)
-              .when(!canAdd, (el) => el.opacity(0.5))
-              .when(canAdd, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88)).on_click((_e, cx) => this.addFolder(this.picker.selectedRow(), cx)))
-              .child(busy ? "正在创建…" : this.worktreeMode ? "新建 worktree" : "添加工作区"),
+          .child(this.picker.renderSearch())
+          .child(this.picker.renderList())
+          .when(Boolean(this.dirError), (el) =>
+            el.child(div().flex_none().px(2).text_size(12).text_color(t.blocked).child(this.dirError)),
           ),
-      );
+      )
+      .child(dialogFooter([this.worktreeMode ? gitLine() : null], [
+        dialogButton("fp-cancel", "取消", () => closeOverlay(props()?.overlay)),
+        dialogButton("fp-confirm", busy ? "正在创建…" : this.worktreeMode ? "新建 worktree" : "添加工作区",
+          (_e, cx) => this.addFolder(this.picker.selectedRow(), cx), { primary: true, disabled: !canAdd }),
+      ]));
   }
 
   // ---- Workspace Context Menu Popup -------------------------------------
@@ -988,7 +911,7 @@ export default class ArcSidebar extends View {
     ];
     if (p.workspace?.kind === "multi") {
       items.push(["管理项目", "folder", "manage-projects"]);
-      items.push(["新建任务工作树", "git-branch", "multi-worktrees"]);
+      items.push(["新建工作树", "git-branch", "multi-worktrees"]);
     }
     if (this.gitKind && p.workspace?.kind !== "multi") {
       items.push(["新建工作树", "git-branch", "worktree-new"]);
@@ -1010,10 +933,6 @@ export default class ArcSidebar extends View {
     closeOverlay(p.overlay);
 
     if (action === "new-terminal") {
-      if (p.workspace?.kind === "multi") {
-        openMultiWorkspace(p.machine, p.workspace);
-        return;
-      }
       if (p.spaceId) {
         const args = { space: p.spaceId };
         if (p.path && p.path !== "~") args.folder = p.path;
@@ -1032,9 +951,7 @@ export default class ArcSidebar extends View {
       return;
     }
     if (action === "multi-worktrees") {
-      openMultiWorkspace(p.machine, null, p.workspace.projects.map((project) => ({
-        alias: project.alias, sourcePath: project.sourcePath,
-      })));
+      openMultiWorkspace(p.machine, null, worktreeCopy(p.workspace));
       return;
     }
 
@@ -1337,10 +1254,6 @@ export default class ArcSidebar extends View {
 
   // The dropdown of a folder's "+": a terminal or an agent in that folder.
   addTerminal(group) {
-    if (group.workspace?.kind === "multi") {
-      openMultiWorkspace(group.machine, group.workspace);
-      return;
-    }
     openAgentMenu({
       machine: group.machine ?? null,
       key: group.key,
@@ -1398,7 +1311,10 @@ export default class ArcSidebar extends View {
   // The menu on the left of the 「工作区」 row: what it shows (全部机器 or one
   // machine) and, open, 全部机器, each machine with its state and how many
   // workspaces it has, and 添加机器. `count(machine)` is only asked while open.
-  machineMenu(names, count, t) {
+  // `width`: the trigger's, in pixels. A `Popover` is not an element of its
+  // own, so `flex_1` on it does nothing and `w_full` on the trigger only fills
+  // the trigger's own content: the width has to be given.
+  machineMenu(names, count, t, width) {
     const all = this.showAll(names);
     const open = Boolean(this.machineMenuOpen);
     const current = all ? { state: "ready", icon: "layers" } : this.machineMark(this.picked);
@@ -1455,13 +1371,15 @@ export default class ArcSidebar extends View {
         run("mod.open", { name: "machine-add" });
       }, { dim: true }));
     const glyph = svg(`mods/workspace-chrome/${current.icon}.svg`).size(13).flex_none().text_color(t.muted);
-    // Laid out like the list's rows: the icon in the first column, the name in the second.
-    const trigger = h_flex().id("arc-machine-menu").h(26).pl(6).pr(7).gap(6).items_center().rounded(7).cursor_pointer()
+    // Laid out like the list's rows: the icon in the first column, the name in
+    // the second, the chevron right after it. It fills the row up to the
+    // buttons (the whole row in the 全部 view), so all of that opens the menu.
+    const trigger = h_flex().id("arc-machine-menu").w(width).h(26).px(6).gap(6).items_center().rounded(7).cursor_pointer()
       .when(open, (el) => el.bg(t.hover))
       .hover((s) => s.bg(t.hover))
       .tooltip("选择显示哪台机器的工作区")
       .child(lead(current.state === "loading" ? glyph.spin(900) : glyph))
-      .child(div().max_w(150).truncate().text_size(13).font_medium().text_color(t.foreground)
+      .child(div().min_w(0).truncate().text_size(13).font_medium().text_color(t.foreground)
         .child(all ? "全部机器" : (this.picked ?? "本机")))
       .child(svg("mods/workspace-chrome/chevron-down.svg").size(10).flex_none().text_color(t.dim));
     return Popover.new("arc-machine-pop").anchor("top_left").open(open)
@@ -1474,9 +1392,9 @@ export default class ArcSidebar extends View {
   }
 
   // A machine's heading in the 全部 view: click to fold it, drag to reorder
-  // the machines; its "+" and folder buttons act on that machine. They show
-  // only while the pointer is on the heading, so the first heading does not
-  // repeat the buttons of the 「工作区」 row just above it.
+  // the machines; its "+" and folder buttons act on that machine and show only
+  // while the pointer is on the heading. They are the 全部 view's only way to
+  // create there: its 「全部机器」 row has none.
   machineHeader(machine, open, t, names, index) {
     const { state, icon } = this.machineMark(machine);
     const where = machine ?? "本机";
@@ -1494,7 +1412,7 @@ export default class ArcSidebar extends View {
     // A section heading rather than one more level of the tree: its icon sits
     // in the column of the folders' chevrons, its name in that of their icons,
     // and the fold chevron right after the name. The right end holds nothing
-    // but the two buttons while hovered, under those of the 「工作区」 row.
+    // but the two buttons while hovered.
     const row = h_flex()
       .id(`arc-mh-${id}`)
       .h(26)
@@ -1864,8 +1782,11 @@ export default class ArcSidebar extends View {
     const count = (machine) => groupsOf(machine, savedWorkspaces,
       allSpaces.filter((s) => (s.machine ?? null) === (machine ?? null)), allPanes, removedIds, looseIds).length;
     // With only this computer there is nothing to choose: the plain title.
+    // The menu spans the row: the sidebar less the row's padding (8 and 8, or
+    // 8 and 12) and, beside the buttons, their 22 + 2 + 22 and the gap of 6.
+    const menuWidth = Math.max(80, sidebarWidth() - (all ? 16 : 20 + 6 + 46));
     const title = names.length > 1
-      ? this.machineMenu(names, count, t)
+      ? this.machineMenu(names, count, t, menuWidth)
       : div().text_size(10).font_semibold().text_color(t.dim).child("工作区");
 
     return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
@@ -1880,15 +1801,18 @@ export default class ArcSidebar extends View {
         });
       })
       // The machine menu (or the plain title) and, on the right, new terminal
-      // and new workspace on `picked`: in the 全部 view, the machine with focus.
+      // and new workspace on the machine shown. The 全部 view shows no one
+      // machine, so there they are left out: each machine's heading has its own.
       // Its left edge is the rows' (8), so the menu's icon and name fall in the list's columns.
-      .child(h_flex().flex_none().pl(names.length > 1 ? 8 : 14).pr(12).pt(7).pb(4).items_center().justify_between()
+      // Without the buttons its right edge is the rows' too, so the menu spans as wide as they do;
+      // with them, 12 keeps the buttons on the line of the rows' "+" and status dots.
+      .child(h_flex().flex_none().gap(6).pl(names.length > 1 ? 8 : 14).pr(all ? 8 : 12).pt(7).pb(4).items_center().justify_between()
         .child(title)
-        .child(h_flex().gap(2).items_center().children([
+        .when(!all, (el) => el.child(h_flex().gap(2).items_center().children([
           // Opens a menu: a terminal, or a coding agent installed on that machine.
           iconButton("arc-new-terminal", "plus", `在${where}新建终端`, () => this.newTerminal()),
           iconButton("arc-new-space", "folder-plus", `在${where}新建工作区（单个或多个目录）`, () => this.openNewWorkspace(this.picked)),
-        ])))
+        ]))))
       .child(v_flex().flex_1().min_h(0).px(8).pt(2).pb(10).gap(1).overflow_y_scrollbar().mode("always").children(rows));
   }
 }
