@@ -67,6 +67,10 @@ def load(request):
         if project.get("type") != ("symlink" if ws["mode"] == "link" else "worktree"):
             raise ValueError("工作区元数据中的项目类型无效")
     ws["machine"] = request.get("machine")
+    # Workspaces made before descriptions were dropped still carry them.
+    ws.pop("description", None)
+    for project in ws["projects"]:
+        project.pop("description", None)
     return ws
 
 
@@ -75,17 +79,12 @@ def digest(text):
 
 
 def instructions(ws):
-    lines = ["# 工作区：" + ws["name"], "", "本文件由 Herdr 管理。请在工作区对话框中编辑说明。", ""]
-    if ws.get("description"):
-        lines.extend([ws["description"], ""])
-    lines.append("项目：")
+    lines = ["# 工作区：" + ws["name"], "", "本文件由 Herdr 管理，会被重新生成。", "", "项目："]
     for project in ws["projects"]:
         if project["status"] != "ready":
             lines.append("- " + project["alias"] + "：尚未就绪。工作区创建成功之前不要修改。")
             continue
         detail = "- " + project["alias"] + "：./" + project["alias"] + "；实际路径：" + project["realPath"]
-        if project.get("description"):
-            detail += "；用途：" + project["description"]
         if project.get("branch"):
             detail += "；分支：" + project["branch"]
         lines.append(detail)
@@ -141,6 +140,19 @@ def verify(project):
             raise ValueError("目录不是已注册的工作树")
 
 
+def default_base(top):
+    # The current branch's upstream, else the remote's default branch, as the
+    # "新建工作区" window does for one folder (workspaces.js inspectRepo).
+    for args in (("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"), ("symbolic-ref", "--short", "refs/remotes/origin/HEAD")):
+        try:
+            value = git(top, *args)
+        except ValueError:
+            continue
+        if value:
+            return value
+    return "HEAD"
+
+
 def prepare(request):
     name = str(request.get("name", "")).strip()
     if not name:
@@ -170,10 +182,13 @@ def prepare(request):
             raise ValueError("源路径不是目录：" + str(source))
         if root == source or source in root.parents:
             raise ValueError("工作区存放目录不能位于被链接的项目内")
-        project = {"alias": alias, "description": str(item.get("description", "")).strip(), "sourcePath": str(source), "realPath": str(source) if mode == "link" else str(root / alias), "path": str(root / alias), "type": "symlink" if mode == "link" else "worktree", "status": "pending", "error": "", "owned": False}
+        project = {"alias": alias, "sourcePath": str(source), "realPath": str(source) if mode == "link" else str(root / alias), "path": str(root / alias), "type": "symlink" if mode == "link" else "worktree", "status": "pending", "error": "", "owned": False}
         source_key = str(source)
         if mode == "worktree":
-            top = Path(git(source, "rev-parse", "--show-toplevel")).resolve()
+            try:
+                top = Path(git(source, "rev-parse", "--show-toplevel")).resolve()
+            except ValueError:
+                raise ValueError(alias + " 不是 Git 仓库，无法新建 worktree：" + str(source))
             project["sourcePath"] = str(top)
             project["commonDir"] = common_dir(top)
             source_key = project["commonDir"]
@@ -181,13 +196,17 @@ def prepare(request):
             git(top, "check-ref-format", "--branch", branch)
             if branch.startswith("-"):
                 raise ValueError("分支名不能以 - 开头")
-            existing = bool(item.get("existingBranch"))
-            base = str(item.get("base") or "HEAD").strip()
-            git(top, "rev-parse", "--verify", "--end-of-options", ("refs/heads/" + branch if existing else base) + "^{commit}")
-            if not existing:
-                refs = git(top, "for-each-ref", "--format=%(refname)", "refs/heads/" + branch).splitlines()
-                if "refs/heads/" + branch in refs:
-                    raise ValueError("分支已存在；请选择「已有分支」：" + branch)
+            refs = git(top, "for-each-ref", "--format=%(refname)", "refs/heads/" + branch).splitlines()
+            # Not said either way: a branch that exists already is checked out.
+            existing = ("refs/heads/" + branch) in refs if item.get("existingBranch") is None else bool(item.get("existingBranch"))
+            # A project's own base (the "多个目录" side sends one per folder) comes before one said for the whole request.
+            base = str(item.get("base") or request.get("base") or default_base(top)).strip()
+            try:
+                git(top, "rev-parse", "--verify", "--end-of-options", ("refs/heads/" + branch if existing else base) + "^{commit}")
+            except ValueError:
+                raise ValueError(alias + " 没有分支 " + (branch if existing else base))
+            if not existing and "refs/heads/" + branch in refs:
+                raise ValueError("分支已存在：" + branch)
             checked_out = git(top, "worktree", "list", "--porcelain", "-z").split("\0")
             if "branch refs/heads/" + branch in checked_out:
                 raise ValueError("分支已被其他工作树检出：" + branch)
@@ -198,7 +217,7 @@ def prepare(request):
         projects.append(project)
     storage.mkdir(parents=True, exist_ok=True)
     root.mkdir(mode=0o700)
-    ws = {"id": ws_id, "kind": "multi", "key": "multi:" + ws_id, "name": name, "description": str(request.get("description", "")).strip(), "machine": request.get("machine"), "mode": mode, "rootPath": str(root), "path": str(root), "projects": projects, "status": "incomplete", "ruleHashes": {}}
+    ws = {"id": ws_id, "kind": "multi", "key": "multi:" + ws_id, "name": name, "machine": request.get("machine"), "mode": mode, "rootPath": str(root), "path": str(root), "projects": projects, "status": "incomplete", "ruleHashes": {}}
     save(ws)
     return ws
 
@@ -373,10 +392,6 @@ def main(request):
             if not name:
                 raise ValueError("需要工作区名称")
             ws["name"] = name
-            ws["description"] = str(request.get("description", "")).strip()
-            purposes = request.get("purposes", {})
-            for project in ws["projects"]:
-                project["description"] = str(purposes.get(project["alias"], project["description"])).strip()
             write_rules(ws)
             save(ws)
             return ws

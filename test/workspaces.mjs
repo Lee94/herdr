@@ -4,8 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { agentArguments, createGitClient, createWorkspaceClient, workspaceForSpace, workspaceContainsPath } from "../mods/arc-sidebar/workspaces.js";
+import { agentArguments, branchMenu, createGitClient, createWorkspaceClient, workspaceForSpace, workspaceContainsPath } from "../mods/arc-sidebar/workspaces.js";
 import { workspaceBackend } from "../mods/arc-sidebar/workspace-backend.js";
+import { defaultWorkspaceName, dirTarget, displayPath, normFolder, projectAliases } from "../mods/arc-sidebar/folder-picker.js";
 
 const execute = promisify(execFile);
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-workspaces-")));
@@ -29,7 +30,7 @@ const git = async (folder, ...args) => {
 const read = (ws) => JSON.parse(fs.readFileSync(path.join(ws.rootPath, ".herdr-workspace.json"), "utf8"));
 const save = (ws) => fs.writeFileSync(path.join(ws.rootPath, ".herdr-workspace.json"), JSON.stringify(ws));
 const storagePath = path.join(temp, "task folders");
-const project = (sourcePath, alias) => ({ sourcePath, alias, description: `${alias} purpose` });
+const project = (sourcePath, alias) => ({ sourcePath, alias });
 
 try {
   const frontend = path.join(temp, "frontend source");
@@ -66,9 +67,18 @@ try {
   assert.match(rules, /自身适用的指令文件/);
   assert.equal(rules, fs.readFileSync(path.join(linked.rootPath, "CLAUDE.md"), "utf8"));
 
-  linked = await operate("update", { ...linked, name: "New name", description: "Task context", purposes: { frontend: "Web UI" } });
-  assert.match(fs.readFileSync(path.join(linked.rootPath, "CLAUDE.md"), "utf8"), /New name[\s\S]*Task context[\s\S]*Web UI/);
+  linked = await operate("update", { ...linked, name: "New name" });
+  assert.match(fs.readFileSync(path.join(linked.rootPath, "CLAUDE.md"), "utf8"), /New name[\s\S]*frontend：\.\/frontend/);
   assert.equal(read(linked).name, "New name");
+  // Descriptions are gone: ones an older version saved are dropped, and never written to the rules.
+  const legacy = read(linked);
+  legacy.description = "Old task";
+  legacy.projects[0].description = "Old purpose";
+  save(legacy);
+  linked = await operate("inspect", linked);
+  assert.equal(read(linked).description, undefined);
+  assert.equal(read(linked).projects[0].description, undefined);
+  assert.doesNotMatch(fs.readFileSync(path.join(linked.rootPath, "AGENTS.md"), "utf8"), /Old|用途/);
   assert.deepEqual(agentArguments({ run: ["claude"] }, linked), ["claude", "--add-dir", ...linked.projects.map((p) => p.realPath)]);
   assert.throws(() => agentArguments({ run: ["unknown-agent"] }, linked), /访问权限/);
   const persisted = { ...linked, spaceIds: ["space-1"] };
@@ -126,6 +136,9 @@ try {
 
   await assert.rejects(() => prepare({ mode: "worktree", branch: "main", projects: projects.map((p) => ({ ...p, existingBranch: true })) }), /已被其他工作树检出/);
   await assert.rejects(() => prepare({ mode: "worktree", branch: "task", projects: [project(frontend, "a"), project(frontend, "b")] }), /重复添加/);
+  const plain = path.join(temp, "plain folder");
+  fs.mkdirSync(plain);
+  await assert.rejects(() => prepare({ mode: "worktree", branch: "task", projects: [project(plain, "plain")] }), /plain 不是 Git 仓库/);
   let task = await prepare({ mode: "worktree", branch: "payment-v2" });
   task = await operate("apply", task);
   assert.equal(task.status, "ready", JSON.stringify(task.projects));
@@ -144,7 +157,10 @@ try {
   assert.equal(await git(frontend, "rev-parse", "--verify", "refs/heads/payment-v2"), await git(frontend, "rev-parse", "HEAD"));
   assert.equal(await git(frontend, "branch", "--show-current"), "main");
 
-  let existing = await prepare({ mode: "worktree", branch: "payment-v2", projects: projects.map((p) => ({ ...p, existingBranch: true })) });
+  await assert.rejects(() => prepare({ mode: "worktree", branch: "payment-v2", projects: projects.map((p) => ({ ...p, existingBranch: false })) }), /分支已存在/);
+  // Not said either way, a branch that exists is checked out as it is.
+  let existing = await prepare({ mode: "worktree", branch: "payment-v2" });
+  assert.deepEqual(existing.projects.map((p) => p.existingBranch), [true, true]);
   existing = await operate("apply", existing);
   assert.equal(existing.status, "ready");
   await operate("cleanup", existing);
@@ -170,6 +186,33 @@ try {
   assert.equal(inspected.current, "feature");
   assert.equal(inspected.defaultBase, "origin/main");
   assert.ok(inspected.refs.some((ref) => ref.name === "origin/main" && ref.kind === "remote"));
+  // A fork's second remote gets its own group in the base-branch dropdown, after origin.
+  await git(solo, "update-ref", "refs/remotes/upstream/main", baseCommit);
+  await git(solo, "update-ref", "refs/remotes/upstream/release/1.0", baseCommit);
+  await git(solo, "config", "remote.upstream.url", "https://example.test/upstream.git");
+  await git(solo, "config", "remote.upstream.fetch", "+refs/heads/*:refs/remotes/upstream/*");
+  await git(solo, "config", "remote.origin.url", "https://example.test/origin.git");
+  await git(solo, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+  // A folder saved as "~/…" is read from the machine's home folder.
+  const forked = await gitClient.inspectRepo(`~/${path.basename(solo)}`, null);
+  assert.equal(forked.top, solo);
+  assert.equal(forked.upstream, "origin/main");
+  assert.equal(forked.refs.find((ref) => ref.name === "upstream/release/1.0").remote, "upstream");
+  const menu = branchMenu([forked]);
+  assert.deepEqual(menu.map((group) => group.title), ["本地分支", "远端 origin", "远端 upstream"]);
+  assert.deepEqual(menu[0].entries.map((entry) => [entry.name, entry.current]), [["feature", 1], ["main", 0]]);
+  assert.equal(menu[1].entries[0].name, "origin/main");
+  assert.equal(menu[1].entries[0].tracking, 1);
+  assert.deepEqual(branchMenu([forked], "RELEASE").map((group) => group.entries.map((entry) => entry.name)), [["upstream/release/1.0"]]);
+  assert.deepEqual(branchMenu([forked], "", 1).map((group) => group.more), [1, 0, 1]);
+  // With several repositories, a branch says how many have it.
+  const other = { current: "main", upstream: "origin/main", refs: [{ name: "main", kind: "local", remote: "", at: 1 }, { name: "origin/main", kind: "remote", remote: "origin", at: 1 }] };
+  const both = branchMenu([forked, other]);
+  assert.deepEqual(both[0].entries.map((entry) => [entry.name, entry.count]), [["main", 2], ["feature", 1]]);
+  assert.equal(both[1].entries[0].tracking, 2);
+  await git(solo, "update-ref", "-d", "refs/remotes/upstream/main");
+  await git(solo, "update-ref", "-d", "refs/remotes/upstream/release/1.0");
+  await git(solo, "config", "--remove-section", "remote.upstream");
 
   const fromRemote = await gitClient.createWorktree({ folder: solo, branch: "task-from-remote", on: null });
   assert.equal(await git(fromRemote.path, "branch", "--show-current"), "task-from-remote");
@@ -268,12 +311,34 @@ try {
     return proxy;
   }
   const find = (node, id) => node?.key === id ? node : (node?.nodes ?? []).map((child) => typeof child === "object" ? find(child, id) : null).find(Boolean);
+  // The picker draws and reads keys; here only what it hands the form matters.
+  class FolderPicker {
+    constructor(_cx, opts) { this.opts = opts; this.text = ""; this.userHome = ""; }
+    focus() {}
+    key() { return false; }
+    setPath(text) { this.text = text; }
+    async resolveTyped() { return null; }
+    renderSearch() { return element(); }
+    renderList() { return element(); }
+  }
+  const remembered = [];
+  // The dropdown draws itself; here only what the form hands it and takes back matters.
+  class BranchSelect {
+    constructor(_cx, opts) { this.opts = opts; this.open = false; }
+    key() { return false; }
+    close() { this.open = false; }
+    render() { return element(); }
+    renderTag(look) { this.look = look; return element(); }
+  }
   const bindings = {
-    div: element, v_flex: element, h_flex: element, Input: { new: element }, InputState: State,
+    div: element, svg: element, v_flex: element, h_flex: element, Input: { new: element }, InputState: State,
     exec, knownAgents: async () => [{ name: "Claude Code", run: ["claude"], installed: true }],
-    pickFolder: async () => frontend, run: (action, args) => calls.push({ action, args }),
+    run: (action, args) => calls.push({ action, args }),
     closeOverlay: (id) => calls.push({ action: "close", id }), theme: () => ({}),
     agentArguments, createGitClient, createWorkspaceClient,
+    BranchSelect, worktreeSwitch: (id, on, onChange) => element().id(id).on_click((_e, cx) => onChange(!on, cx)),
+    FolderPicker, PICKER_ICONS: {}, rememberFolder: (_machine, folder) => remembered.push(folder),
+    defaultWorkspaceName, dirTarget, displayPath, normFolder, projectAliases,
   };
   const MultiWorkspace = new Function(...Object.keys(bindings), `${uiSource}\nreturn MultiWorkspace;`)(...Object.values(bindings));
   let savedWorkspace;
@@ -282,17 +347,24 @@ try {
     pending: (ws) => calls.push({ action: "pending", id: ws.id }),
     remove: (ws) => calls.push({ action: "remove", id: ws.id }),
     hasTerminals: () => activeTerminals,
+    recents: () => [],
   };
   const ui = new MultiWorkspace({ machine: null, overlay: "test-dialog" }, cx, store);
   await drain();
-  ui.name.set_value("UI task");
+  const pick = (target, row, event = {}) => target.picker.opts.onPick(row, event, cx);
   ui.storage.set_value(storagePath);
-  ui.rows[0].source.set_value(frontend);
-  assert.equal(ui.rows[0].alias.value(), "frontend source");
-  ui.rows[0].alias.set_value(" web ");
-  find(ui.render(), "multi-add-project").handlers.click();
-  ui.rows[1].source.set_value(backend);
-  ui.rows[1].alias.set_value("api");
+  // The storage folder names itself when it is empty or not made yet.
+  assert.equal(ui.picker.opts.emptyNote(dirTarget(`${storagePath}/`)), "还没有多项目工作区");
+  assert.equal(ui.picker.opts.emptyNote(`${storagePath}/`), "还没有多项目工作区");
+  assert.equal(ui.picker.opts.emptyNote("~"), "");
+  // Enter or a click ticks a folder, and again unticks it, however its path is written.
+  pick(ui, { kind: "child", path: frontend, git: true });
+  pick(ui, { kind: "child", path: backend, git: true }, { click: true });
+  pick(ui, { kind: "recent", path: `${backend}/` });
+  assert.deepEqual(ui.selected.map((item) => item.path), [frontend]);
+  pick(ui, { kind: "recent", path: backend });
+  assert.equal(ui.picker.opts.checked({ path: `${frontend}/` }), true);
+  assert.equal(ui.picker.opts.checked({ path: temp }), false);
   find(ui.render(), "multi-create").handlers.click();
   assert.equal(ui.busy, true);
   const event = { stopped: false, stop_propagation() { this.stopped = true; } };
@@ -302,11 +374,14 @@ try {
   await drain();
   assert.equal(ui.error, "");
   assert.equal(savedWorkspace.status, "ready");
-  assert.equal(savedWorkspace.projects.length, 2);
-  ui.rows[0].description.set_value("UI purpose updated");
+  // Without a name the workspace is named after its folders, and each project after its folder.
+  assert.equal(savedWorkspace.name, "frontend source + backend source");
+  assert.deepEqual(savedWorkspace.projects.map((p) => p.alias), ["frontend source", "backend source"]);
+  assert.deepEqual(remembered, [frontend, backend]);
+  ui.name.set_value("UI task");
   find(ui.render(), "multi-save").handlers.click();
   await drain();
-  assert.equal(savedWorkspace.projects[0].description, "UI purpose updated");
+  assert.equal(savedWorkspace.name, "UI task");
   const uiLinked = savedWorkspace;
   find(ui.render(), "multi-agent-0").handlers.click();
   await drain();
@@ -315,12 +390,22 @@ try {
   assert.deepEqual(launch.args.argv, ["claude", "--add-dir", frontend, backend]);
   assert.equal(calls.some((call) => call.action === "close"), true);
 
+  // The manager window turns into the picker for a task copy.
+  const manager = new MultiWorkspace({ machine: null, overlay: "manage-dialog", workspace: uiLinked }, cx, store);
+  await drain();
+  assert.equal(manager.workspace.status, "ready");
+  assert.equal(manager.picker, null);
+  find(manager.render(), "multi-clone").handlers.click();
+  assert.equal(manager.workspace, null);
+  assert.ok(manager.picker);
+  assert.deepEqual(manager.selected.map((item) => item.path), [frontend, backend]);
+
+  // The root of a workspace, picked in the picker, opens it.
   const restoredUi = new MultiWorkspace({ machine: null, overlay: "restore-dialog" }, cx, store);
-  restoredUi.restorePath.set_value(uiLinked.rootPath);
-  find(restoredUi.render(), "multi-restore").handlers.click();
+  pick(restoredUi, { kind: "child", path: uiLinked.rootPath, ws: true });
   await drain();
   assert.equal(restoredUi.workspace.id, uiLinked.id);
-  assert.equal(restoredUi.rows[0].alias.value(), "web");
+  assert.equal(restoredUi.selected.length, 0);
   activeTerminals = true;
   find(restoredUi.render(), "multi-cleanup").handlers.click();
   find(restoredUi.render(), "multi-cleanup").handlers.click();
@@ -330,24 +415,71 @@ try {
   activeTerminals = false;
   find(restoredUi.render(), "multi-clone").handlers.click();
   assert.equal(restoredUi.mode, "worktree");
-  await drain();
-  assert.equal(restoredUi.rows[0].base.value(), "origin/main");
-  assert.equal(restoredUi.rows[1].base.value(), "origin/main");
-  restoredUi.name.set_value("UI worktree task");
+  assert.deepEqual(restoredUi.selected.map((item) => item.alias), ["frontend source", "backend source"]);
   restoredUi.storage.set_value(storagePath);
+  find(restoredUi.render(), "multi-create").handlers.click();
+  await drain();
+  assert.match(restoredUi.error, /新分支名/);
   restoredUi.branch.set_value("ui-task");
+  // Each ticked repository's branches are read for the dropdown in its tag, which lists only its own.
+  await drain();
+  const [frontendSelect, backendSelect] = restoredUi.selected.map((item) => restoredUi.selectFor(item));
+  assert.equal(frontendSelect.opts.loading(), false);
+  assert.equal(backendSelect.opts.repos().length, 1);
+  assert.equal(backendSelect.opts.defaultEntry().detail, "origin/main");
+  restoredUi.render();
+  assert.deepEqual([frontendSelect.look.label, frontendSelect.look.tone], ["origin/main", "default"]);
+  // Each folder's pick is its own.
+  await git(frontend, "branch", "frontend-only");
+  restoredUi.repos.clear();
+  restoredUi.loadRepos();
+  await drain();
+  frontendSelect.opts.onPick("frontend-only", cx);
+  restoredUi.render();
+  assert.deepEqual([frontendSelect.look.label, frontendSelect.look.tone], ["frontend-only", "chosen"]);
+  assert.equal(backendSelect.look.tone, "default");
+  // A branch gone since it was read is refused before anything is made, and its chip says so.
+  backendSelect.opts.onPick("frontend-only", cx);
+  restoredUi.render();
+  assert.equal(backendSelect.look.tone, "missing");
+  find(restoredUi.render(), "multi-create").handlers.click();
+  await drain();
+  assert.match(restoredUi.error, /backend source 没有分支 frontend-only/);
+  assert.equal(restoredUi.workspace, null);
+  await assert.rejects(() => prepare({ mode: "worktree", branch: "nope", base: "frontend-only" }), /backend 没有分支 frontend-only/);
+  backendSelect.opts.onPick("main", cx);
   find(restoredUi.render(), "multi-create").handlers.click();
   await drain();
   assert.equal(restoredUi.error, "");
   assert.equal(restoredUi.workspace.status, "ready");
   assert.equal(await git(restoredUi.workspace.projects[0].path, "branch", "--show-current"), "ui-task");
+  assert.deepEqual(restoredUi.workspace.projects.map((p) => p.base), ["frontend-only", "main"]);
   find(restoredUi.render(), "multi-cleanup").handlers.click();
   find(restoredUi.render(), "multi-cleanup").handlers.click();
   await drain();
   assert.equal(restoredUi.error, "");
   assert.equal(fs.existsSync(restoredUi.workspace.rootPath), false);
+  // The switch turns worktrees off and on; left to default, each repository starts from its own.
+  const defaults = new MultiWorkspace({ machine: null, overlay: "default-dialog" }, cx, store);
+  pick(defaults, { kind: "child", path: frontend, git: true });
+  pick(defaults, { kind: "child", path: backend, git: true });
+  assert.equal(defaults.mode, "link");
+  find(defaults.render(), "multi-worktree").handlers.click();
+  assert.equal(defaults.mode, "worktree");
+  await drain();
+  assert.deepEqual(defaults.selected.map((item) => defaults.selectFor(item).opts.repos().length), [1, 1]);
+  defaults.storage.set_value(storagePath);
+  defaults.branch.set_value("ui-default-task");
+  find(defaults.render(), "multi-create").handlers.click();
+  await drain();
+  assert.equal(defaults.error, "");
+  assert.deepEqual(defaults.workspace.projects.map((p) => p.base), ["origin/main", "origin/main"]);
+  find(defaults.render(), "multi-cleanup").handlers.click();
+  find(defaults.render(), "multi-cleanup").handlers.click();
+  await drain();
+  assert.equal(defaults.error, "");
   await operate("cleanup", uiLinked);
-  console.log("Workspace UI actions: create, edit, agent argv, reopen, clone, busy-close and active-terminal cleanup guards passed.");
+  console.log("Workspace UI actions: ticking folders, default names, rename, agent argv, reopening from the picker, task copies, the worktree switch, per-folder base branches, busy-close and active-terminal cleanup guards passed.");
 } finally {
   fs.rmSync(temp, { recursive: true, force: true });
 }
