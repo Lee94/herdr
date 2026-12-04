@@ -1588,7 +1588,7 @@ export default class ArcSidebar extends View {
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => { cx.stop_propagation(); this.toggle(foldKey(group.machine, group.key), cx); })
         .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11).text_color(t.dim)))
-      .child(svg(`mods/workspace-chrome/${group.workspace ? "folder-plus" : "folder"}.svg`).size(14).flex_none().text_color(on ? t.foreground : t.dim))
+      .child(svg("mods/workspace-chrome/folder.svg").size(14).flex_none().text_color(on ? t.foreground : t.dim))
       .child(div().flex_1().min_w(0).truncate().child(group.label))
       // No folder count here: beside the "+" it read as a count of terminals.
       // Only a workspace that isn't ready gets a mark.
