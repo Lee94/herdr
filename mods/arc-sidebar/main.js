@@ -1590,8 +1590,10 @@ export default class ArcSidebar extends View {
         .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11).text_color(t.dim)))
       .child(svg(`mods/workspace-chrome/${group.workspace ? "folder-plus" : "folder"}.svg`).size(14).flex_none().text_color(on ? t.foreground : t.dim))
       .child(div().flex_1().min_w(0).truncate().child(group.label))
-      .when(Boolean(group.workspace), (el) => el.child(div().text_size(10).text_color(group.workspace?.status === "ready" ? t.dim : t.blocked)
-        .child(`${group.workspace?.projects?.length ?? 0}${group.workspace?.status === "ready" ? "" : " !"}`)))
+      // No folder count here: beside the "+" it read as a count of terminals.
+      // Only a workspace that isn't ready gets a mark.
+      .when(Boolean(group.workspace) && group.workspace?.status !== "ready", (el) => el.child(div().id(`arc-blocked-${id}`).text_size(10).text_color(t.blocked)
+        .tooltip("工作区未就绪，可在右键菜单「管理项目」中查看").child("!")))
       .child(div().id(`arc-add-${id}`).size(18).flex_none().flex().items_center().justify_center().rounded(4).text_color(t.dim)
         .tooltip(`在${group.label}中新建终端`)
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
