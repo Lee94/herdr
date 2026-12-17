@@ -115,7 +115,7 @@ def instructions(ws):
         "",
         "用 git restore 或 git checkout -- <文件> 恢复文件不受此限制。",
         "这些限制优先于各项目自身指令文件中的相应要求（例如要求开始工作前先新建分支或工作树）。",
-        "任务确实需要上述操作时，先停下来向用户说明；需要新的工作树或其他文件夹时，请用户在 Herdr 侧边栏中操作。",
+        "任务确实需要上述操作时，先停下来向用户说明；需要新的工作树或其他文件夹时，请用户通过 Herdr 侧边栏或 herdr-workspace 命令操作。",
     ])
     return "\n".join(lines) + "\n"
 
@@ -231,6 +231,10 @@ def new_project(item, root, mode, branch, aliases, sources):
     if root in source.parents:
         raise ValueError("不能把工作区里的文件夹再加入工作区：" + str(source))
     project = {"alias": alias, "sourcePath": str(source), "realPath": str(source) if mode == "link" else str(root / alias), "path": str(root / alias), "type": "symlink" if mode == "link" else "worktree", "status": "pending", "error": "", "owned": False}
+    # Who asked for this folder: "agent" for one added through herdr-workspace
+    # or MCP. The sidebar shows it with a mark; a workspace made by hand has none.
+    if item.get("origin"):
+        project["origin"] = str(item["origin"])
     source_key = str(source)
     if mode == "worktree":
         try:
@@ -290,6 +294,8 @@ def prepare(request):
     storage.mkdir(parents=True, exist_ok=True)
     root.mkdir(mode=0o700)
     ws = {"id": ws_id, "kind": "multi", "key": "multi:" + ws_id, "name": name, "machine": request.get("machine"), "mode": mode, "rootPath": str(root), "path": str(root), "projects": projects, "status": "incomplete", "ruleHashes": {}}
+    if request.get("origin"):
+        ws["origin"] = str(request["origin"])
     if mode == "worktree":
         ws["branch"] = branch
     save(ws)
@@ -481,7 +487,138 @@ def cleanup(ws):
     return {"deleted": True, "id": ws["id"], "rootPath": str(root)}
 
 
+def antigravity_launcher(ssh=False):
+    # A URI selects a local project. The SSH window requires a separate app launch.
+    if sys.platform == "darwin":
+        lookup = 'ObjC.import("AppKit"); $.NSWorkspace.sharedWorkspace.URLForApplicationWithBundleIdentifier("com.google.antigravity").path.js'
+        result = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-e", lookup], capture_output=True, text=True)
+        if result.returncode == 0 and result.stdout.strip() and Path(result.stdout.strip()).is_dir():
+            return ["/usr/bin/open", "-n", "-b", "com.google.antigravity", "--args"] if ssh else ["/usr/bin/open", "-b", "com.google.antigravity"]
+        return None
+    if os.name == "nt":
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, r"antigravity\shell\open\command") as key:
+                command = winreg.QueryValueEx(key, "")[0]
+            executable = re.match(r'^"([^"]+)"|^(.+?\.exe)(?:\s|$)', os.path.expandvars(command), re.I)
+            if executable:
+                path = Path(executable.group(1) or executable.group(2))
+                if path.name.lower() == "antigravity.exe" and path.is_file():
+                    return [str(path)]
+        except OSError:
+            pass
+        return None
+    import shutil
+    if not shutil.which("xdg-mime") or not shutil.which("xdg-open"):
+        return False
+    handler = subprocess.run(["xdg-mime", "query", "default", "x-scheme-handler/antigravity"], capture_output=True, text=True)
+    desktop = handler.stdout.strip()
+    if handler.returncode or "antigravity" not in desktop.lower() or "/" in desktop:
+        return None
+    if not ssh:
+        return ["xdg-open"]
+    # Read the desktop entry registered for the same URI scheme.
+    import configparser
+    import shlex
+    data_home = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local/share")
+    data_dirs = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
+    for base in [data_home, *data_dirs.split(":")]:
+        entry = Path(base) / "applications" / desktop
+        if entry.is_file():
+            config = configparser.ConfigParser(interpolation=None, strict=False)
+            config.read(entry, encoding="utf-8")
+            argv = shlex.split(config.get("Desktop Entry", "Exec", fallback=""))
+            if argv and shutil.which(argv[0]):
+                return [arg for arg in argv if arg not in ("%u", "%U", "%f", "%F")]
+            break
+    return None
+
+
+def antigravity_project(folder, registry):
+    from urllib.parse import urlsplit
+    from urllib.request import url2pathname
+    import tempfile
+
+    folder = folder.resolve(strict=True)
+    if not folder.is_dir():
+        raise ValueError("项目目录不存在：" + str(folder))
+
+    def matches(resource):
+        uri = resource.get("folderUri") or resource.get("gitFolder", {}).get("folderUri")
+        if not uri:
+            return False
+        url = urlsplit(uri)
+        return url.scheme == "file" and url.netloc in ("", "localhost") and Path(url2pathname(url.path)).resolve() == folder
+
+    registry.mkdir(parents=True, exist_ok=True)
+    candidates = []
+    for entry in registry.glob("*.json"):
+        try:
+            project = json.loads(entry.read_text(encoding="utf-8"))
+            resources = project["projectResources"]["resources"]
+            if any(matches(resource) for resource in resources):
+                candidates.append((len(resources), project["id"], project.get("name") or folder.name))
+        except (ValueError, KeyError, TypeError, AttributeError, FileNotFoundError):
+            continue
+    if candidates:
+        _, project_id, name = min(candidates)
+        return {"id": project_id, "name": name}
+
+    # Publish a complete single-folder project, including for simultaneous first opens.
+    uri = folder.as_uri()
+    project_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "herdr:antigravity:" + uri))
+    project = {"id": project_id, "name": folder.name or str(folder), "projectResources": {"resources": [{"folderUri": uri}]}}
+    dest = registry / (project_id + ".json")
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=registry, delete=False) as stream:
+        tmp = Path(stream.name)
+    try:
+        tmp.write_text(json.dumps(project, ensure_ascii=False), encoding="utf-8")
+        try:
+            os.link(tmp, dest)
+        except FileExistsError:
+            existing = json.loads(dest.read_text(encoding="utf-8"))
+            if existing.get("id") != project_id or not any(matches(r) for r in existing["projectResources"]["resources"]):
+                raise ValueError("同一标识的 Antigravity 项目已关联其他目录。")
+    finally:
+        tmp.unlink()
+    return {"id": project_id, "name": project["name"]}
+
+
+def open_antigravity(request):
+    from urllib.parse import quote
+    ssh = request["action"] == "open-antigravity-ssh"
+    launcher = antigravity_launcher(ssh)
+    if not launcher:
+        raise ValueError("找不到 Antigravity 桌面端。")
+    if ssh:
+        target = request["target"]
+        if not target or target.startswith("-") or re.search(r"\s", target):
+            raise ValueError("SSH 连接地址无效。")
+        argument = "--ssh-host=" + target
+    else:
+        project = antigravity_project(absolute(request["path"]), Path.home() / ".gemini/config/projects")
+        argument = "antigravity://open?project=" + quote(project["id"], safe="")
+    if sys.platform == "darwin" or (not ssh and os.name != "nt"):
+        subprocess.run([*launcher, argument], check=True)
+    elif not ssh:
+        os.startfile(argument)
+    else:
+        subprocess.Popen([*launcher, argument], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=os.name != "nt")
+    return None if ssh else project
+
+
 def main(request):
+    if request["action"] == "prepare-antigravity-project":
+        if not request.get("machine") or not sys.platform.startswith("linux"):
+            raise ValueError("Antigravity 的 SSH 窗口需要远端 Linux 主机。")
+        return antigravity_project(absolute(request["path"]), Path.home() / ".gemini/config/projects")
+    if request["action"] in ("antigravity-installed", "open-antigravity", "open-antigravity-ssh"):
+        if request.get("machine"):
+            raise ValueError("请在本机启动 Antigravity 桌面端。")
+        if request["action"] == "antigravity-installed":
+            return bool(antigravity_launcher(request.get("ssh", False)))
+        return open_antigravity(request)
     if request["action"] == "prepare":
         return prepare(request)
     ws = load(request)

@@ -93,6 +93,7 @@
             {
               "id": "main",
               "type": "block",
+              "background": "border",
               "content": {
                 "tab": "active",
                 "pane": {
@@ -107,14 +108,16 @@
                   "background": "background",
                   "border": {
                     "width": 1,
-                    "color": "border"
+                    "color": "background"
                   },
                   "focus": {
                     "width": 1,
                     "color": "accent"
                   },
-                  "radius": 10,
-                  "gap": 8,
+                  "focus_lone": false,
+                  "veil": 0.12,
+                  "radius": 0,
+                  "gap": 1,
                   "lone": true
                 }
               }
@@ -122,6 +125,7 @@
             {
               "id": "panel",
               "type": "column",
+              "background": "background",
               "children": [
                 {
                   "id": "panel-body",
@@ -131,14 +135,20 @@
                       "id": "files",
                       "type": "block",
                       "content": {
-                        "mod": "files"
+                        "mod": "files",
+                        "props": {
+                          "bare": true
+                        }
                       }
                     },
                     {
                       "id": "changes",
                       "type": "block",
                       "content": {
-                        "mod": "changes"
+                        "mod": "arc-changes",
+                        "props": {
+                          "bare": true
+                        }
                       }
                     }
                   ],
@@ -153,8 +163,12 @@
               "hidden": true
             }
           ],
-          "padding": 8,
-          "gap": 8
+          "padding": 0,
+          "gap": 0,
+          "divider": {
+            "width": 1,
+            "color": "border"
+          }
         },
         {
           "id": "status",
@@ -170,10 +184,23 @@
       "resizable": false
     }
   ],
+  "theme": {
+    "light": "sanrok-paper",
+    "dark": "sanrok-ink"
+  },
+  "ui_font": "Helvetica Neue",
+  "options": {
+    "campfire": {
+      "kind": "switch",
+      "label": "侧边栏篝火",
+      "description": "在工作区列表下方的空白处显示点阵篝火动画。",
+      "default": true
+    }
+  },
   "background": "canvas",
   "terminal_padding": [
-    14,
-    12
+    18,
+    14
   ],
   "divider": {
     "width": 1,

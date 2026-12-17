@@ -3,9 +3,14 @@
   "version": "0.1.0",
   "description": "Personal Herdr mods and layouts",
   "type": "module",
+  "bin": {
+    "herdr-workspace": "./bin/herdr-workspace.mjs",
+    "herdr-mcp": "./bin/herdr-mcp.mjs"
+  },
   "scripts": {
     "install:app": "node install-herdr-app.mjs",
-    "test": "node test/workspaces.mjs && node test/folder-picker.mjs && node test/order.mjs"
+    "start:mcp": "node bin/herdr-mcp.mjs",
+    "test": "node test/workspaces.mjs && node test/git-sync.mjs && node test/folder-picker.mjs && node test/order.mjs && node test/campfire.mjs && node test/changes.mjs && node test/port-forward.mjs && node test/mcp.mjs"
   },
   "keywords": [
     "herdr",

@@ -26,7 +26,7 @@ export function worktreeSwitch(id, on, onChange, { disabled = false, tip = "" } 
   return h_flex().id(`${id}-wrap`).flex_none().tooltip(tip).child(
     Switch.new(id).checked(on).disabled(disabled)
       .on_change((checked, cx) => onChange(checked, cx))
-      .child(h_flex().h(32).px(8).gap(7).items_center().rounded(7)
+      .child(h_flex().h(32).px(8).gap(7).items_center().rounded(4)
         .when(disabled, (el) => el.opacity(0.5))
         .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)))
         .child(track)
@@ -113,7 +113,7 @@ export class BranchSelect {
 
   row(t, index, { name, label, detail = "", tags = "" }, chosen) {
     const id = this.opts.id;
-    return h_flex().id(`${id}-item-${index}`).flex_none().min_h(28).px(8).py(4).gap(8).items_center().rounded(6)
+    return h_flex().id(`${id}-item-${index}`).flex_none().min_h(28).px(8).py(4).gap(8).items_center().rounded(4)
       .role("list_box_option").aria_selected(chosen)
       .when(index === this.at, (el) => el.bg(t.hover).aria_active_descendant())
       .cursor_pointer().hover((s) => s.bg(t.hover))
@@ -151,12 +151,12 @@ export class BranchSelect {
     if (this.at < 0) this.at = Math.max(0, items.findIndex((item) => item.name === value));
     if (this.at >= items.length) this.at = items.length - 1;
     const empty = this.opts.loading?.() ? "正在读取分支…" : repos.length ? "没有匹配的分支" : "没有可选的分支";
-    return v_flex().id(`${this.opts.id}-menu`).w(320).max_h(320).p(4).gap(4).rounded(8)
+    return v_flex().id(`${this.opts.id}-menu`).w(320).max_h(320).p(4).gap(4).rounded(5)
       .border_1().border_color(t.border).bg(t.popover).shadow_lg().text_color(t.foreground)
       .on_key_down((event, cx) => {
         if (this.key(event, cx)) cx.stop_propagation();
       })
-      .child(Input.new(this.query).flex_none().h(28).px(8).items_center().rounded(6)
+      .child(Input.new(this.query).flex_none().h(28).px(8).items_center().rounded(4)
         .border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground))
       .child(v_flex().id(`${this.opts.id}-list`).role("list_box").flex_1().min_h(0).gap(1).overflow_y_scroll()
         .when(!rows.length, (el) => el.child(div().px(8).py(6).text_size(11.5).text_color(t.muted).child(empty)))
@@ -171,7 +171,7 @@ export class BranchSelect {
     const value = this.opts.value();
     const label = this.label(value);
     const loading = Boolean(this.opts.loading?.());
-    const trigger = h_flex().id(`${this.opts.id}-trigger`).h(30).px(9).gap(6).items_center().rounded(7)
+    const trigger = h_flex().id(`${this.opts.id}-trigger`).h(30).px(9).gap(6).items_center().rounded(4)
       .when(width === null, (el) => el.w_full()).when(width !== null, (el) => el.w(width))
       .border_1().border_color(this.open ? t.accent : t.input).bg(t.background)
       .cursor_pointer().hover((s) => s.bg(t.hover))

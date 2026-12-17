@@ -5,9 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { agentArguments, branchMenu, createGitClient, createWorkspaceClient, workspaceForSpace, workspaceContainsPath, worktreeCopy } from "../mods/arc-sidebar/workspaces.js";
+import { antigravitySshTarget, openAntigravityProject, agentArguments, branchMenu, createGitClient, createWorkspaceClient, workspaceForSpace, workspaceContainsPath, worktreeCopy } from "../mods/arc-sidebar/workspaces.js";
+import { workspaceCommand } from "../mods/arc-sidebar/workspace-commands.js";
 import { workspaceBackend } from "../mods/arc-sidebar/workspace-backend.js";
 import { defaultWorkspaceName, dirTarget, displayPath, normFolder, projectAliases } from "../mods/arc-sidebar/folder-picker.js";
+import { readTemplates, templateFromWorkspace, templatesFor, upsertTemplate, withoutTemplate } from "../mods/arc-sidebar/templates.js";
 
 const execute = promisify(execFile);
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-workspaces-")));
@@ -34,6 +36,27 @@ const storagePath = path.join(temp, "task folders");
 const project = (sourcePath, alias) => ({ sourcePath, alias });
 
 try {
+  const sshMachine = { name: "build", host: "worker", target: "dev@worker:2222", via: false };
+  assert.equal(antigravitySshTarget([sshMachine], "build"), sshMachine.target);
+  assert.equal(antigravitySshTarget([{ ...sshMachine, via: true }], "build"), null);
+  assert.equal(antigravitySshTarget([], "build"), null);
+  const launches = [];
+  const dispatch = async (...args) => {
+    launches.push(args);
+    return { name: "远端项目" };
+  };
+  const remotePath = "/srv/一个 project";
+  const remoteProject = await openAntigravityProject(dispatch, remotePath, "build", sshMachine.target);
+  assert.equal(remoteProject.name, "远端项目");
+  assert.deepEqual(launches.splice(0), [
+    ["prepare-antigravity-project", { path: remotePath }, "build"],
+    ["open-antigravity-ssh", { target: sshMachine.target }],
+  ]);
+  await assert.rejects(openAntigravityProject(dispatch, remotePath, "build", null), /SSH/);
+  assert.deepEqual(launches, []);
+  await openAntigravityProject(dispatch, temp, null, null);
+  assert.deepEqual(launches, [["open-antigravity", { path: temp }]]);
+
   const frontend = path.join(temp, "frontend source");
   const backend = path.join(temp, "backend source");
   for (const folder of [frontend, backend]) {
@@ -43,6 +66,42 @@ try {
     await git(folder, "add", "file.txt");
     await git(folder, "commit", "-m", "initial");
   }
+  // CLI requests must use the addressed machine and preserve the UI's terminal checks.
+  const cliWorkspaces = new Map();
+  let busy = false;
+  const cli = (action, args = {}) => workspaceCommand({ action, machine: null, folders: [], bases: {}, ...args }, {
+    list: () => [...cliWorkspaces.values()], operate,
+    store: {
+      save(ws) { cliWorkspaces.set(ws.id, ws); return ws; },
+      remove(ws) { cliWorkspaces.delete(ws.id); },
+      hasTerminals: () => busy,
+    },
+  });
+  const cliWs = await cli("create", { folders: [frontend], name: "CLI test", storagePath });
+  assert.equal(cliWs.status, "ready");
+  assert.deepEqual(await cli("list", { machine: "elsewhere" }), []);
+  const added = await cli("add", { target: cliWs.id, folders: [backend] });
+  busy = true;
+  await assert.rejects(cli("remove", { target: cliWs.rootPath, alias: added.projects[1].alias }), /终端/);
+  await assert.rejects(cli("delete", { target: cliWs.name }), /终端/);
+  busy = false;
+  await cli("forget", { target: cliWs.name });
+  assert.equal(cliWorkspaces.size, 0);
+  assert.equal((await cli("import", { target: cliWs.rootPath })).id, cliWs.id);
+  await cli("delete", { target: cliWs.id });
+  assert.ok(!fs.existsSync(cliWs.rootPath) && fs.existsSync(frontend));
+
+  // Requests made by an agent mark what they create; a later plain request adds
+  // nothing to an old folder.
+  const cliAgent = await cli("create", { folders: [frontend], name: "Agent test", storagePath, origin: "agent" });
+  assert.equal(cliAgent.origin, "agent");
+  assert.equal(cliAgent.projects[0].origin, "agent");
+  assert.equal(read(cliAgent).origin, "agent");
+  assert.equal(read(cliAgent).projects[0].origin, "agent");
+  const addedPlain = await cli("add", { target: cliAgent.id, folders: [backend] });
+  assert.equal(addedPlain.projects[1].origin, undefined);
+  await cli("delete", { target: cliAgent.id });
+
   const projects = [project(frontend, "frontend"), project(backend, "backend")];
   const prepare = (extra = {}) => operate("prepare", { name: "Payment $(touch nope)", mode: "link", storagePath, projects, ...extra });
 
@@ -112,6 +171,8 @@ try {
     assert.deepEqual(Object.keys(read(linked).ruleHashes), ["CLAUDE.md"]);
   }
   assert.deepEqual(agentArguments({ run: ["claude"] }, linked), ["claude", "--add-dir", ...linked.projects.map((p) => p.realPath)]);
+  const wrapped = { key: "claude", run: ["sh", "-c", '"$@"', "sh", "claude"] };
+  assert.deepEqual(agentArguments(wrapped, linked), [...wrapped.run, "--add-dir", ...linked.projects.map(p => p.realPath)]);
   assert.throws(() => agentArguments({ run: ["unknown-agent"] }, linked), /访问权限/);
   const persisted = { ...linked, spaceIds: ["space-1"] };
   assert.equal(workspaceForSpace({ id: "space-1" }, [persisted], "/elsewhere").id, linked.id);
@@ -331,6 +392,37 @@ try {
     await git(repo, "config", "branch.main.merge", "refs/heads/main");
   }
 
+  // Templates keep the folders, aliases, mode and each worktree's base branch,
+  // but neither the workspace's own branch nor anything a new workspace names
+  // for itself. A same-named template on the same machine is updated in place.
+  const templateSource = {
+    machine: "build", mode: "worktree", projects: [
+      { alias: "web", sourcePath: "/srv/web", base: "origin/main", branch: "pay" },
+      { alias: "api", sourcePath: "/srv/api", base: "main", branch: "pay" },
+    ],
+  };
+  const savedTemplate = templateFromWorkspace(templateSource, "支付模板");
+  assert.equal(savedTemplate.machine, "build");
+  assert.deepEqual(savedTemplate.projects, [
+    { sourcePath: "/srv/web", alias: "web", base: "origin/main" },
+    { sourcePath: "/srv/api", alias: "api", base: "main" },
+  ]);
+  assert.deepEqual(templateFromWorkspace({ mode: "link", projects: templateSource.projects }, "links").projects, [
+    { sourcePath: "/srv/web", alias: "web" },
+    { sourcePath: "/srv/api", alias: "api" },
+  ]);
+  const templateList = upsertTemplate([], savedTemplate);
+  assert.equal(templatesFor(templateList, "build").length, 1);
+  assert.equal(templatesFor(templateList, null).length, 0);
+  const updatedTemplates = upsertTemplate(templateList, {
+    ...savedTemplate, id: "another", projects: [{ sourcePath: "/srv/web", alias: "web" }],
+  });
+  assert.equal(updatedTemplates.length, 1);
+  assert.equal(updatedTemplates[0].id, savedTemplate.id);
+  assert.deepEqual(updatedTemplates[0].projects, [{ sourcePath: "/srv/web", alias: "web" }]);
+  assert.equal(withoutTemplate(updatedTemplates, savedTemplate.id).length, 0);
+  assert.deepEqual(readTemplates([{ name: "empty", mode: "link", projects: [] }, { name: "bad", mode: "nope", projects: [{ sourcePath: "/a" }] }]), []);
+
   const uiSource = fs.readFileSync(new URL("../mods/arc-sidebar/multi-workspace.js", import.meta.url), "utf8")
     .replace(/^import .*;$/gm, "")
     .replace("export class MultiWorkspace", "class MultiWorkspace");
@@ -348,6 +440,7 @@ try {
     value() { return this.text; }
     on(event, callback) { this.handlers[event] = callback; }
     set_value(text) { this.text = text; this.handlers.change?.(); }
+    focus() {}
   }
   function element() {
     let proxy;
@@ -383,18 +476,33 @@ try {
     render() { return element(); }
     renderTag(look) { this.look = look; return element(); }
   }
+  // The template dropdown draws through a Popover; here its trigger and content
+  // are elements too, so a test can find them.
+  class Popover {
+    constructor() { this.nodes = []; }
+    static new() { return new Popover(); }
+    anchor() { return this; }
+    open(on) { this.isOpen = on; return this; }
+    on_open_change(callback) { this.onChange = callback; return this; }
+    trigger(el) { this.nodes.push(el); return this; }
+    content(el) { this.nodes.push(el); return this; }
+  }
+  const sharedState = {};
   const bindings = {
-    div: element, svg: element, v_flex: element, h_flex: element, InputState: State,
+    div: element, svg: element, v_flex: element, h_flex: element, InputState: State, Popover,
     // dialog-kit.js draws; here a button is its id and, unless disabled, its click.
     dialogButton: (id, _label, action, opts = {}) => element().id(id).when(!opts.disabled, (el) => el.on_click(action)),
     linkButton: (id, _icon, _label, action, opts = {}) => element().id(id).when(!opts.disabled, (el) => el.on_click(action)),
     dialogFooter: (left, right) => element().children([...left, ...right].filter(Boolean)),
     dialogHeader: element, fieldBox: element, busyNote: element,
     exec, closeOverlay: (id) => calls.push({ action: "close", id }), theme: () => ({}),
+    shared: (key) => sharedState[key],
+    setShared: (key, value) => { sharedState[key] = value; return null; },
     createGitClient, createWorkspaceClient,
     BranchSelect, worktreeSwitch: (id, on, onChange) => element().id(id).on_click((_e, cx) => onChange(!on, cx)),
     FolderPicker, PICKER_ICONS: {}, rememberFolder: (_machine, folder) => remembered.push(folder),
     defaultWorkspaceName, dirTarget, displayPath, normFolder, projectAliases,
+    templateFromWorkspace, templatesFor, upsertTemplate, withoutTemplate, TEMPLATES_KEY: "arc.templates",
   };
   const MultiWorkspace = new Function(...Object.keys(bindings), `${uiSource}\nreturn MultiWorkspace;`)(...Object.values(bindings));
   let savedWorkspace;
@@ -465,6 +573,41 @@ try {
   find(addingWindow.render(), "multi-add-cancel").handlers.click(undefined, cx);
   assert.deepEqual(handOffs.at(-1), ["manager", uiLinked.id]);
   assert.equal(calls.some((call) => call.action === "close" && call.id === "adding-dialog"), true);
+
+  // The manager saves its folders, aliases and mode as a template; a creating
+  // form on the same machine ticks them all at once. Saving the same name again
+  // updates that template, and deleting it asks first.
+  manager.startSavingTemplate(cx);
+  assert.ok(manager.templateName);
+  manager.templateName.set_value("链接模板");
+  find(manager.render(), "multi-template-confirm").handlers.click();
+  const savedTemplates = sharedState["arc.templates"];
+  assert.equal(savedTemplates.length, 1);
+  assert.equal(savedTemplates[0].machine, null);
+  assert.equal(savedTemplates[0].mode, "link");
+  assert.deepEqual(savedTemplates[0].projects.map((p) => [p.alias, p.sourcePath]), [
+    ["frontend source", frontend], ["backend source", backend],
+  ]);
+  assert.equal(manager.templateName, null);
+  assert.match(manager.templateNote, /已保存模板/);
+  manager.startSavingTemplate(cx);
+  manager.templateName.set_value("链接模板");
+  find(manager.render(), "multi-template-confirm").handlers.click();
+  assert.equal(sharedState["arc.templates"].length, 1);
+  assert.match(manager.templateNote, /已更新模板/);
+
+  const fromTemplate = new MultiWorkspace({ machine: null, overlay: "template-dialog" }, cx, store);
+  await drain();
+  assert.equal(fromTemplate.templates().length, 1);
+  assert.ok(find(fromTemplate.render(), "multi-template-trigger"));
+  fromTemplate.applyTemplate(fromTemplate.templates()[0], cx);
+  assert.equal(fromTemplate.mode, "link");
+  assert.deepEqual(fromTemplate.selected.map((item) => item.alias), ["frontend source", "backend source"]);
+  fromTemplate.removeTemplate(fromTemplate.templates()[0], cx);
+  assert.equal(fromTemplate.confirmTemplate, sharedState["arc.templates"][0].id);
+  fromTemplate.removeTemplate(fromTemplate.templates()[0], cx);
+  assert.deepEqual(fromTemplate.templates(), []);
+  assert.equal(find(fromTemplate.render(), "multi-template-trigger"), undefined);
 
   // The root of a workspace, picked in the picker, opens it.
   let restoredUi = new MultiWorkspace({ machine: null, overlay: "restore-dialog" }, cx, store);
@@ -619,7 +762,7 @@ try {
   assert.deepEqual(defaults.workspace.projects.map((p) => p.base), ["origin/main", "origin/main"]);
   await operate("cleanup", defaults.workspace);
   await operate("cleanup", uiLinked);
-  console.log("Workspace UI actions: ticking folders, default names, rename on Enter and on close, no terminal, agent or removed buttons, reopening from the picker, adding and deleting folders (links and worktrees) with terminal and uncommitted-change guards, worktree copies keeping each repository's base branch, the worktree switch, per-folder base branches and busy-close passed.");
+  console.log("Workspace UI actions: ticking folders, default names, rename on Enter and on close, no terminal, agent or removed buttons, reopening from the picker, adding and deleting folders (links and worktrees) with terminal and uncommitted-change guards, worktree copies keeping each repository's base branch, the worktree switch, per-folder base branches, saving and applying templates, and busy-close passed.");
 } finally {
   fs.rmSync(temp, { recursive: true, force: true });
 }

@@ -16,7 +16,7 @@ const ICONS = {
 // The machine a window works on, as a small chip.
 export function machineChip(machine) {
   const t = theme();
-  return h_flex().flex_none().px(7).py(2).gap(5).items_center().rounded(5)
+  return h_flex().flex_none().px(7).py(2).gap(5).items_center().rounded(4)
     .bg(t.raised).border_1().border_color(t.border).text_size(11).text_color(t.muted)
     .child(svg(machine ? ICONS.server : ICONS.monitor).size(11))
     .child(machine ?? "本机");
@@ -27,7 +27,7 @@ export function dialogHeader({ icon, title, machine = null, extra = null }) {
   const t = theme();
   return h_flex().flex_none().px(16).pt(14).pb(10).gap(8).items_center().border_b_1().border_color(t.border)
     .child(svg(icon).size(16).flex_none().text_color(t.accent))
-    .child(div().flex_none().font_semibold().text_size(14.5).child(title))
+    .child(div().flex_none().font_medium().text_size(15).child(title))
     .child(machineChip(machine))
     .child(div().flex_1())
     .when(Boolean(extra), (el) => el.child(extra))
@@ -44,10 +44,10 @@ export function dialogFooter(left, right) {
 
 export function dialogButton(id, label, action, { primary = false, danger = false, disabled = false, small = false } = {}) {
   const t = theme();
-  return h_flex().id(id).flex_none().h(small ? 24 : 30).px(small ? 10 : primary ? 14 : 12).items_center().rounded(small ? 6 : 7)
+  return h_flex().id(id).flex_none().h(small ? 24 : 30).px(small ? 10 : primary ? 14 : 12).items_center().rounded(4)
     .text_size(small ? 12 : 12.5)
     .when(primary, (el) => el.bg(t.solid).text_color(t.solid_foreground).font_medium())
-    .when(!primary, (el) => el.border_1().border_color(danger ? t.blocked : t.input).bg(t.raised)
+    .when(!primary, (el) => el.border_1().border_color(danger ? t.blocked : t.input).bg(t.popover)
       .text_color(danger ? t.blocked : t.foreground))
     .when(disabled, (el) => el.opacity(0.5))
     .when(!disabled, (el) => el.cursor_pointer()
@@ -59,7 +59,7 @@ export function dialogButton(id, label, action, { primary = false, danger = fals
 // A quiet action with an icon: in a footer's left part, or a panel's heading.
 export function linkButton(id, icon, label, action, { active = false, disabled = false, tip = "" } = {}) {
   const t = theme();
-  return h_flex().id(id).flex_none().h(26).px(7).gap(5).items_center().rounded(6)
+  return h_flex().id(id).flex_none().h(26).px(7).gap(5).items_center().rounded(4)
     .text_size(12).text_color(active ? t.accent : t.muted)
     .when(Boolean(tip), (el) => el.tooltip(tip))
     .when(disabled, (el) => el.opacity(0.5))
@@ -80,7 +80,7 @@ export function busyNote(text) {
 // While `readOnly` it shows the value as text.
 export function fieldBox(state, { icon = null, focused = false, readOnly = false, trailing = null } = {}) {
   const t = theme();
-  return h_flex().h(32).px(10).gap(8).items_center().rounded(7)
+  return h_flex().h(32).px(10).gap(8).items_center().rounded(4)
     .border_1().border_color(focused ? t.accent : t.input).bg(t.background)
     .when(Boolean(icon), (el) => el.child(svg(icon).size(13).flex_none().text_color(t.dim)))
     .child(readOnly

@@ -8,13 +8,14 @@
 // on a single line, and add what a new import brings to the test's bindings.)
 
 import { div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState } from "gpui-base";
-import { exec, closeOverlay, theme } from "herdr";
+import { v_flex, h_flex, InputState, Popover } from "gpui-base";
+import { exec, closeOverlay, theme, shared, setShared } from "herdr";
 import { busyNote, dialogButton, dialogFooter, dialogHeader, fieldBox, linkButton } from "./dialog-kit.js";
 import { createGitClient, createWorkspaceClient } from "./workspaces.js";
 import { FolderPicker, PICKER_ICONS, rememberFolder } from "./picker-view.js";
 import { BranchSelect, worktreeSwitch } from "./branch-select.js";
 import { defaultWorkspaceName, dirTarget, displayPath, normFolder, projectAliases } from "./folder-picker.js";
+import { TEMPLATES_KEY, templateFromWorkspace, templatesFor, upsertTemplate, withoutTemplate } from "./templates.js";
 
 const operate = createWorkspaceClient(exec);
 const gitClient = createGitClient(exec);
@@ -27,7 +28,10 @@ const ICONS = {
   link: "mods/arc-sidebar/icons/link.svg",
   storage: "mods/workspace-chrome/folder.svg",
   workspace: "mods/workspace-chrome/layers.svg",
+  template: "mods/workspace-chrome/layers.svg",
+  chevron: "mods/workspace-chrome/chevron-down.svg",
   warning: "mods/arc-sidebar/icons/circle-alert.svg",
+  bot: "mods/arc-sidebar/icons/bot.svg",
 };
 const ROW = 32;
 
@@ -61,6 +65,14 @@ export class MultiWorkspace {
     this.selected = [];
     this.repairs = new Map();
     this.picker = null;
+    // Templates (templates.js, in shared state): the creating form's dropdown,
+    // the manager's "保存为模板" name field, and a template whose deletion waits
+    // for a second click.
+    this.templateOpen = false;
+    this.templateAt = 0;
+    this.confirmTemplate = null;
+    this.templateName = null;
+    this.templateNote = "";
     // The field with the keyboard, for its ring.
     this.focused = null;
     this.name = this.input(this.workspace?.name ?? "", this.workspace ? "工作区名称" : "工作区名称（可选，默认用所选文件夹名）");
@@ -166,6 +178,75 @@ export class MultiWorkspace {
   // An open dropdown takes ↑↓ and Escape. Answers whether one took the key.
   selectKey(event, cx) {
     return [...this.selects.values()].some((select) => select.key(event, cx));
+  }
+
+  // This machine's saved templates. They sit in shared state (templates.js), so
+  // one saved in a manager is there in the next "新建工作区" window.
+  templates() {
+    return templatesFor(shared(TEMPLATES_KEY), this.machine);
+  }
+
+  writeTemplates(templates) {
+    setShared(TEMPLATES_KEY, templates);
+  }
+
+  // A template replaces what is ticked: its folders and aliases, link or
+  // worktree mode, and each worktree's base branch. The workspace name and the
+  // new branch name stay as they are — every new workspace gives its own.
+  applyTemplate(template, cx) {
+    if (this.busy || !template || this.workspace) return;
+    this.mode = template.mode === "worktree" ? "worktree" : "link";
+    this.selected = template.projects.map((project) => ({ path: project.sourcePath, alias: project.alias ?? "" }));
+    this.bases.clear();
+    for (const project of template.projects) {
+      if (project.base) this.bases.set(normFolder(this.machine, project.sourcePath), project.base);
+    }
+    // The branches are read again: the mode may have just changed, and these
+    // are another set of folders.
+    this.repos.clear();
+    for (const select of this.selects.values()) select.close(cx);
+    this.templateOpen = false;
+    this.confirmTemplate = null;
+    this.templateAt = 0;
+    this.error = "";
+    this.loadRepos();
+    (cx ?? this.cx).notify();
+  }
+
+  // The first click asks, the second deletes the template.
+  removeTemplate(template, cx) {
+    if (this.busy) return;
+    if (this.confirmTemplate !== template.id) {
+      this.confirmTemplate = template.id;
+      (cx ?? this.cx).notify();
+      return;
+    }
+    this.writeTemplates(withoutTemplate(shared(TEMPLATES_KEY), template.id));
+    this.confirmTemplate = null;
+    if (!this.templates().length) this.templateOpen = false;
+    (cx ?? this.cx).notify();
+  }
+
+  // An open template menu takes ↑↓, Enter and Escape. Answers whether it took the key.
+  templateKey(event, cx) {
+    if (!this.templateOpen) return false;
+    if (event.key === "escape") {
+      this.templateOpen = false;
+      this.confirmTemplate = null;
+      (cx ?? this.cx).notify();
+      return true;
+    }
+    if (event.key !== "down" && event.key !== "up" && event.key !== "enter") return false;
+    const templates = this.templates();
+    if (!templates.length) return true;
+    if (event.key === "enter") {
+      this.applyTemplate(templates[Math.min(this.templateAt, templates.length - 1)], cx);
+      return true;
+    }
+    const step = event.key === "down" ? 1 : -1;
+    this.templateAt = (this.templateAt + step + templates.length) % templates.length;
+    (cx ?? this.cx).notify();
+    return true;
   }
 
   // Reads the ticked folders' branches for the base-branch dropdown, each once.
@@ -372,6 +453,55 @@ export class MultiWorkspace {
     }));
   }
 
+  // "保存为模板" asks for a name in the manager; Enter saves it, Escape cancels.
+  startSavingTemplate(cx) {
+    const ws = this.workspace;
+    if (this.busy || !ws?.projects?.length) return;
+    if (!this.templateName) {
+      this.templateName = this.input(ws.name, "模板名称");
+      this.templateName.on("submit", () => this.saveTemplate());
+    }
+    this.templateName.set_value(ws.name);
+    this.templateNote = "";
+    this.error = "";
+    (cx ?? this.cx).notify();
+    this.templateName.focus();
+  }
+
+  cancelTemplate() {
+    this.templateName = null;
+    this.templateNote = "";
+    this.error = "";
+    this.handle.focus();
+    this.cx.notify();
+  }
+
+  // Saves the workspace's folders, aliases, mode and base branches. A template
+  // of the same name on this machine is updated rather than added again.
+  saveTemplate() {
+    const ws = this.workspace;
+    if (this.busy || !ws || !this.templateName) return;
+    const name = this.templateName.value().trim();
+    if (!name) {
+      this.error = "请输入模板名称。";
+      this.cx.notify();
+      return;
+    }
+    const template = templateFromWorkspace(ws, name);
+    if (!template.projects.length) {
+      this.error = "这个工作区还没有文件夹，不能保存为模板。";
+      this.cx.notify();
+      return;
+    }
+    const existed = this.templates().some((item) => item.name === name);
+    this.writeTemplates(upsertTemplate(shared(TEMPLATES_KEY), template));
+    this.templateName = null;
+    this.templateNote = existed ? `已更新模板「${name}」` : `已保存模板「${name}」`;
+    this.error = "";
+    this.handle.focus();
+    this.cx.notify();
+  }
+
   close() {
     if (this.busy) return;
     this.saveName(() => closeOverlay(this.p.overlay));
@@ -504,7 +634,7 @@ export class MultiWorkspace {
   // A panel like the picker's list: a heading, then rows that scroll.
   panel(id, heading, action, rows, { grow = false, maxRows = 0 } = {}) {
     const t = theme();
-    return v_flex().flex_none().min_h(0).rounded(8).border_1().border_color(t.border).bg(t.background)
+    return v_flex().flex_none().min_h(0).rounded(5).border_1().border_color(t.border).bg(t.background)
       .when(grow, (el) => el.flex_1())
       .child(h_flex().flex_none().h(30).pl(10).pr(4).gap(6).items_center()
         .child(div().flex_1().min_w(0).truncate().text_size(11).font_medium().text_color(t.dim).child(heading))
@@ -513,6 +643,59 @@ export class MultiWorkspace {
         .when(grow, (el) => el.flex_1())
         .when(maxRows > 0, (el) => el.max_h(maxRows * (ROW + 1) + 4))
         .children(rows));
+  }
+
+  // The templates of this machine, in the creating form: a dropdown whose rows
+  // replace the ticks with a saved set of folders.
+  renderTemplatePicker(t) {
+    const templates = this.templates();
+    if (!templates.length) return null;
+    const open = this.templateOpen;
+    const trigger = h_flex().id("multi-template-trigger").flex_none().h(30).px(9).gap(6).items_center().rounded(4)
+      .border_1().border_color(open ? t.accent : t.input).bg(t.background)
+      .cursor_pointer().hover((s) => s.bg(t.hover))
+      .tooltip("用保存过的文件夹组合替换当前勾选")
+      .child(svg(ICONS.template).size(13).flex_none().text_color(t.dim))
+      .child(div().text_size(12).text_color(t.muted).child("从模板创建"))
+      .child(svg(ICONS.chevron).size(12).flex_none().text_color(t.dim));
+    const menu = () => v_flex().id("multi-template-menu").w(320).max_h(320).p(4).gap(1).rounded(5)
+      .border_1().border_color(t.border).bg(t.popover).shadow_lg().text_color(t.foreground)
+      .child(div().flex_none().px(8).py(4).text_size(10.5).font_medium().text_color(t.dim).child("从模板创建"))
+      .child(v_flex().flex_1().min_h(0).gap(1).overflow_y_scroll()
+        .children(templates.map((template) => this.renderTemplate(template, t))));
+    return h_flex().flex_none().gap(8).items_center()
+      .child(Popover.new("multi-template-pop").anchor("top_left").open(open)
+        .on_open_change((value, cx) => {
+          this.templateOpen = value;
+          this.confirmTemplate = null;
+          if (value) this.templateAt = 0;
+          cx.notify();
+        })
+        .trigger(trigger)
+        .content(open ? menu() : div()))
+      .child(div().text_size(11).text_color(t.dim).child("替换当前勾选的文件夹"));
+  }
+
+  renderTemplate(template, t) {
+    const asking = this.confirmTemplate === template.id;
+    const detail = `${template.projects.length} 个文件夹 · ${template.mode === "worktree" ? "worktree" : "软链接"}`;
+    return h_flex().id(`multi-template-${template.id}`).flex_none().min_h(40).px(8).py(5).gap(8).items_center().rounded(4)
+      .cursor_pointer().hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => this.applyTemplate(template, cx))
+      .child(svg(ICONS.template).size(14).flex_none().text_color(t.muted))
+      .child(v_flex().flex_1().min_w(0)
+        .child(div().truncate().text_size(12.5).text_color(t.foreground).child(template.name))
+        .child(div().truncate().text_size(10.5).text_color(asking ? t.blocked : t.dim)
+          .child(asking ? "再次点击右侧图标删除模板" : detail)))
+      .child(h_flex().id(`multi-template-delete-${template.id}`).flex_none().size(22)
+        .items_center().justify_center().rounded(4).text_color(asking ? t.blocked : t.dim)
+        .tooltip(asking ? "再次点击删除这个模板" : "删除模板")
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          this.removeTemplate(template, cx);
+        })
+        .child(svg(ICONS.trash).size(12)));
   }
 
   // The ticked folders, one row each, under the list; with worktrees on, each
@@ -527,7 +710,7 @@ export class MultiWorkspace {
       const info = this.repos.get(normFolder(this.machine, item.path));
       const notRepo = worktree && (item.git === false || info === null);
       const tag = worktree && !notRepo ? this.renderBase(item, aliases[index]) : null;
-      return h_flex().id(`multi-chip-${index}`).flex_none().h(ROW).pl(8).pr(4).gap(8).items_center().rounded(6)
+      return h_flex().id(`multi-chip-${index}`).flex_none().h(ROW).pl(8).pr(4).gap(8).items_center().rounded(4)
         .hover((s) => s.bg(t.hover))
         .tooltip(displayPath(item.path, home))
         .child(svg(item.git || info ? PICKER_ICONS.folderGit : PICKER_ICONS.folder).size(14).flex_none().text_color(notRepo ? t.blocked : t.muted))
@@ -535,7 +718,7 @@ export class MultiWorkspace {
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(notRepo ? t.blocked : t.dim)
           .child(notRepo ? "不是 Git 仓库，无法新建 worktree" : parentOf(displayPath(item.path, home))))
         .when(Boolean(tag), (el) => el.child(tag))
-        .child(h_flex().id(`multi-unpick-${index}`).flex_none().size(22).items_center().justify_center().rounded(5)
+        .child(h_flex().id(`multi-unpick-${index}`).flex_none().size(22).items_center().justify_center().rounded(4)
           .text_color(t.dim).tooltip("取消勾选")
           .when(!this.busy, (el) => el.cursor_pointer().hover((s) => s.bg(t.raised).text_color(t.foreground))
             .on_click(() => this.toggle(item)))
@@ -552,6 +735,7 @@ export class MultiWorkspace {
   }
 
   renderCreate() {
+    const t = theme();
     const worktree = this.mode === "worktree";
     return [
       // The name and the worktree switch first, as on the "单个目录" side; the branch under them.
@@ -562,6 +746,7 @@ export class MultiWorkspace {
           tip: "开启后每个 Git 仓库各建一个 worktree，放在工作区里，分支已存在时直接检出它，原仓库里未提交的改动不会带过去；关闭时用软链接放入原目录，改动直接写进原目录",
         })),
       worktree ? this.field(this.branch, { icon: ICONS.branch, grow: false }).flex_none() : null,
+      this.renderTemplatePicker(t),
       this.picker.renderSearch(),
       this.picker.renderList(),
       this.renderSelected(),
@@ -577,7 +762,7 @@ export class MultiWorkspace {
     const ready = project.status === "ready";
     const tip = [`来源 ${project.sourcePath}`, project.path ? `工作区里 ${project.path}` : ""].filter(Boolean).join("\n");
     if (asking) {
-      return h_flex().id(`multi-project-${project.alias}`).flex_none().min_h(ROW + 8).px(8).py(4).gap(8).items_center().rounded(6)
+      return h_flex().id(`multi-project-${project.alias}`).flex_none().min_h(ROW + 8).px(8).py(4).gap(8).items_center().rounded(4)
         .border_1().border_color(t.blocked)
         .child(svg(ICONS.trash).size(13).flex_none().text_color(t.blocked))
         .child(div().flex_1().min_w(0).text_size(12).text_color(t.foreground).child(project.type === "worktree"
@@ -589,12 +774,14 @@ export class MultiWorkspace {
         }, { small: true }))
         .child(this.button(`remove-confirm-${project.alias}`, "删除", () => this.removeFolder(project), { danger: true, small: true }));
     }
-    return v_flex().id(`multi-project-${project.alias}`).flex_none().rounded(6)
-      .child(h_flex().h(ROW).pl(8).pr(4).gap(8).items_center().rounded(6)
+    return v_flex().id(`multi-project-${project.alias}`).flex_none().rounded(4)
+      .child(h_flex().h(ROW).pl(8).pr(4).gap(8).items_center().rounded(4)
         .hover((s) => s.bg(t.hover))
         .tooltip(tip)
         .child(svg(project.type === "worktree" ? PICKER_ICONS.folderGit : ICONS.link).size(14).flex_none().text_color(ready ? t.muted : t.blocked))
         .child(div().flex_none().max_w(200).truncate().text_color(t.foreground).child(project.alias))
+        .when(project.origin === "agent", (el) => el.child(svg(ICONS.bot).size(12).flex_none()
+          .text_color(t.dim).tooltip("由 Agent 添加")))
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(parentOf(project.sourcePath)))
         .when(Boolean(project.base), (el) => el.child(div().flex_none().max_w(170).truncate().text_size(11.5).text_color(t.dim)
           .child(`基于 ${project.base}`)))
@@ -602,7 +789,7 @@ export class MultiWorkspace {
           .text_color(project.status === "failed" ? t.blocked : t.working)
           .child(this.statusText(project.status))))
         .when(!cleaning, (el) => el.child(h_flex().id(`multi-delete-${project.alias}`).flex_none().size(22)
-          .items_center().justify_center().rounded(5).text_color(t.dim)
+          .items_center().justify_center().rounded(4).text_color(t.dim)
           .tooltip("删除文件夹")
           .when(!this.busy, (b) => b.cursor_pointer().hover((s) => s.bg(t.raised).text_color(t.blocked))
             .on_click(() => this.removeFolder(project)))
@@ -616,7 +803,7 @@ export class MultiWorkspace {
 
   chip(icon, text, color = null) {
     const t = theme();
-    return h_flex().flex_none().h(22).px(7).gap(5).items_center().rounded(5)
+    return h_flex().flex_none().h(22).px(7).gap(5).items_center().rounded(4)
       .bg(t.raised).border_1().border_color(t.border).text_size(11.5).text_color(color ?? t.muted)
       .when(Boolean(icon), (el) => el.child(svg(icon).size(11).flex_none()))
       .child(text);
@@ -636,19 +823,29 @@ export class MultiWorkspace {
         .child(worktree
           ? this.chip(ICONS.branch, `worktree · ${this.workspaceBranch() || "未知分支"}`)
           : this.chip(ICONS.link, "软链接原目录"))
-        .child(h_flex().flex_none().h(22).px(7).gap(6).items_center().rounded(5).bg(t.raised).border_1().border_color(t.border)
+        .child(h_flex().flex_none().h(22).px(7).gap(6).items_center().rounded(4).bg(t.raised).border_1().border_color(t.border)
           .text_size(11.5).text_color(t.muted)
           .child(div().size(6).rounded(3).bg(dot))
           .child(this.statusText(ws.status)))
         .child(div().id("multi-root").flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim)
           .tooltip(ws.rootPath).child(shortPath(ws.rootPath))),
+      // Saving the folders as a template: the name field appears here, under
+      // the workspace's own name.
+      this.templateName ? h_flex().flex_none().gap(6).items_center()
+        .child(this.field(this.templateName, { icon: ICONS.template }))
+        .child(this.button("template-confirm", "保存", () => this.saveTemplate(), { primary: true }))
+        .child(this.button("template-cancel", "取消", () => this.cancelTemplate()))
+        : null,
+      this.templateNote
+        ? div().flex_none().text_size(11.5).text_color(t.done).child(this.templateNote)
+        : null,
       this.panel("multi-project-list", `文件夹 · ${ws.projects.length}`,
         linkButton("multi-add", ICONS.plus, "添加文件夹", (_e, cx) => this.startAdding(cx), { disabled: this.busy || cleaning }),
         ws.projects.length
           ? ws.projects.map((project) => this.renderProject(project, t))
           : [div().px(6).py(8).text_size(12).text_color(t.dim).child("还没有文件夹，点右上角「添加文件夹」。")],
         { grow: true }),
-    ];
+    ].filter(Boolean);
   }
 
   // Ticking folders to add: the picker, and what they will be.
@@ -689,7 +886,11 @@ export class MultiWorkspace {
       ]);
     }
     const unfinished = ws.status !== "ready" && ws.status !== "cleaning";
-    return dialogFooter([busy], [
+    return dialogFooter([busy ?? linkButton("multi-template-save", ICONS.template, "保存为模板",
+      (_e, cx) => this.startSavingTemplate(cx), {
+        disabled: this.busy || ws.status === "cleaning" || !ws.projects.length,
+        tip: "把这个工作区的文件夹、别名和基准分支保存起来，下次创建时套用",
+      })], [
       unfinished ? this.button("retry", "重试", () => this.retry()) : null,
       this.button("close", "关闭", () => this.close(), { primary: !unfinished }),
     ]);
@@ -707,10 +908,15 @@ export class MultiWorkspace {
           cx.stop_propagation();
           return;
         }
+        if (this.templateKey(event, cx)) {
+          cx.stop_propagation();
+          return;
+        }
         if (event.key === "escape") {
           cx.stop_propagation();
           if (this.busy) return;
-          if (this.adding) this.stopAdding(cx);
+          if (this.templateName) this.cancelTemplate();
+          else if (this.adding) this.stopAdding(cx);
           else if (this.confirmRemove) { this.confirmRemove = null; cx.notify(); }
           else if (ws) this.close();
           else closeOverlay(this.p.overlay);

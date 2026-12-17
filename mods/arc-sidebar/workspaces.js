@@ -35,6 +35,20 @@ export function createWorkspaceClient(exec) {
   };
 }
 
+// A Herdr display name may differ from the OpenSSH destination, including its user and port.
+export function antigravitySshTarget(machines, name) {
+  const machine = machines.find((item) => item.name === name);
+  return machine && !machine.via ? machine.target || null : null;
+}
+
+export async function openAntigravityProject(operate, path, machine, target) {
+  if (!machine) return operate("open-antigravity", { path });
+  if (!target) throw new Error("找不到这台机器的 SSH 连接地址。");
+  const project = await operate("prepare-antigravity-project", { path }, machine);
+  await operate("open-antigravity-ssh", { target });
+  return project;
+}
+
 export function workspaceContainsPath(workspace, folder) {
   const normalize = (value) => {
     const path = String(value ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
@@ -66,7 +80,7 @@ export function agentArguments(agent, workspace) {
   if (workspace.mode !== "link") return argv;
   const paths = workspace.projects.filter((project) => project.status === "ready").map((project) => project.realPath);
   const executable = String(argv[0] ?? "").split(/[\\/]/).pop().replace(/\.(exe|cmd)$/i, "");
-  if (executable !== "claude" && paths.length) {
+  if (agent.key !== "claude" && executable !== "claude" && paths.length) {
     throw new Error("目前只有 Claude Code 会自动获得链接目标的访问权限。请先打开终端，为这个 Agent 配置目录权限后再启动。");
   }
   if (paths.length) argv.push("--add-dir", ...paths);

@@ -74,7 +74,7 @@ export class AgentMenu {
     const agent = index > 0 ? this.agents[index - 1] : null;
     if (index > 0 && !agent) return;
     closeOverlay(this.overlay);
-    this.start(this.target, agent ? { name: agent.name, run: agent.run } : null);
+    this.start(this.target, agent ? { key: agent.key, name: agent.name, run: agent.run } : null);
   }
 
   row(index, icon, label, hint) {
@@ -85,7 +85,7 @@ export class AgentMenu {
       .flex_none()
       .px(9)
       .gap(10)
-      .rounded(7)
+      .rounded(4)
       .items_center()
       .cursor_pointer()
       .text_color(t.foreground)
