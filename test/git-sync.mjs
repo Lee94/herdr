@@ -263,9 +263,9 @@ try {
   assert.equal(update.status.repos.length, 0);
 
   // A worktree workspace follows the branch each project started from. New
-  // commits on that base are fast-forwarded in, or merged when the branch has
-  // local commits; a conflict leaves the branch and the working tree exactly
-  // as they were, and the same merge is not retried or announced twice.
+  // commits on that base are fast-forwarded in, or the branch's own commits are
+  // rebased onto it; a conflict leaves the branch and the working tree exactly
+  // as they were, and the same rebase is not retried or announced twice.
   const wtRemote = path.join(temp, "worktree.git");
   const wtSeed = path.join(temp, "worktree seed");
   const wtRepo = path.join(temp, "worktree repo");
@@ -307,11 +307,14 @@ try {
   await git(wtCopy, "commit", "-m", "local work");
   await pushBase("remote-2.txt", "release 2\n");
   sync = await syncWorktreeBases(exec, worktreeWorkspace, { attempted });
-  assert.deepEqual(sync.results.map((repo) => [repo.state, repo.strategy, repo.merged]), [["updated", "merge", 1]]);
+  assert.deepEqual(sync.results.map((repo) => [repo.state, repo.strategy, repo.merged]), [["updated", "rebase", 1]]);
   assert.equal(read(wtCopy, "local.txt"), "local\n");
   assert.equal(read(wtCopy, "remote-2.txt"), "release 2\n");
   const mergedCounts = await git(wtCopy, "rev-list", "--count", "--left-right", "HEAD...upstream/release");
   assert.equal(mergedCounts.split(/\s+/)[1], "0");
+  // The local commit sits on top of the new base, with no merge commit.
+  assert.equal(await git(wtCopy, "rev-list", "--count", "--merges", "HEAD"), "0");
+  assert.equal(await git(wtCopy, "rev-list", "--count", "upstream/release..HEAD"), "1");
   assert.match(await git(wtCopy, "log", "-2", "--format=%s"), /local work/);
 
   write(wtCopy, "shared.txt", "local conflict\n");
@@ -321,7 +324,7 @@ try {
   const beforeConflict = await git(wtCopy, "rev-parse", "HEAD");
   sync = await syncWorktreeBases(exec, worktreeWorkspace, { attempted });
   assert.deepEqual(sync.results.map((repo) => [repo.state, repo.notify]), [["conflict", true]]);
-  assert.match(sync.results[0].message, /合并冲突/);
+  assert.match(sync.results[0].message, /变基冲突/);
   assert.equal(await git(wtCopy, "rev-parse", "HEAD"), beforeConflict);
   assert.equal(await git(wtCopy, "status", "--porcelain"), "");
   assert.equal(read(wtCopy, "shared.txt"), "local conflict\n");
@@ -361,6 +364,30 @@ try {
   sync = await syncWorktreeBases(exec, blockedWorkspace, { attempted: blockedAttempted });
   assert.deepEqual(sync.results.map((repo) => [repo.state, repo.strategy]), [["updated", "fast-forward"]]);
   assert.equal(read(blockedCopy, "blocked.txt"), "release blocked\n");
+
+  // A rebase already in progress is left alone, not aborted as if this scan
+  // had started it.
+  const rebasingCopy = path.join(temp, "worktree rebasing");
+  await git(wtRepo, "fetch", "upstream");
+  await git(wtRepo, "worktree", "add", "-b", "rebasing", rebasingCopy, "upstream/release");
+  const rebasingWorkspace = { ...worktreeWorkspace, projects: [
+    { alias: "rebasing", path: rebasingCopy, status: "ready", base: "upstream/release" },
+  ] };
+  write(rebasingCopy, "shared.txt", "local rebasing\n");
+  await git(rebasingCopy, "add", "shared.txt");
+  await git(rebasingCopy, "commit", "-m", "local rebasing");
+  await pushBase("shared.txt", "remote rebasing\n");
+  await git(rebasingCopy, "fetch", "upstream");
+  const startedRebase = await exec("git", ["rebase", "--quiet", "upstream/release"], { cwd: rebasingCopy, env });
+  assert.notEqual(startedRebase.code, 0);
+  const rebaseHead = await git(rebasingCopy, "rev-parse", "HEAD");
+  assert.equal((await exec("git", ["rev-parse", "--verify", "--quiet", "REBASE_HEAD"], { cwd: rebasingCopy, env })).code, 0);
+  sync = await syncWorktreeBases(exec, rebasingWorkspace, { attempted: new Map() });
+  assert.deepEqual(sync.results.map((repo) => [repo.state, repo.message]), [["skipped", "仓库正处于变基中"]]);
+  assert.equal(await git(rebasingCopy, "rev-parse", "HEAD"), rebaseHead);
+  assert.equal((await exec("git", ["rev-parse", "--verify", "--quiet", "REBASE_HEAD"], { cwd: rebasingCopy, env })).code, 0);
+  await git(rebasingCopy, "rebase", "--abort");
+  assert.equal(await git(rebasingCopy, "status", "--porcelain"), "");
 
   // A base that cannot be found is a failure, not a guess; nothing changes.
   const missingBase = { ...worktreeWorkspace, projects: [

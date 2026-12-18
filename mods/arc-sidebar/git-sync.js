@@ -1,7 +1,7 @@
 // Periodically looks for new commits on the remote branch a workspace folder
-// tracks, and fast-forwards it on request. A worktree workspace also keeps the
-// branch each project started from merged in. A workspace may hold several
-// repositories; each is checked and updated on its own.
+// tracks, and fast-forwards it on request. A worktree workspace also follows
+// the branch each project started from, rebasing its work onto it. A workspace
+// may hold several repositories; each is checked and updated on its own.
 //
 // The sidebar keeps the results in memory; nothing here waits on a timer.
 
@@ -343,13 +343,14 @@ async function inspectBase(exec, target, { fetch = true } = {}) {
 
 // Brings the base branch of each worktree up to date without ever asking a
 // question: a branch with no commits of its own is fast-forwarded, one with
-// local commits gets a merge commit, and a merge that conflicts is aborted,
-// leaving the branch and the working tree exactly as they were. Repositories
-// with tracked local changes, an unfinished merge, or a base that cannot be
-// fetched are skipped untouched. `attempted` remembers a conflict (and a
-// failure notice) by the commits it saw, so the next pass neither retries the
-// same merge nor repeats the notice; a new commit on either side clears it.
-// Results are per repository, so one repository does not stop the others.
+// local commits is rebased onto the base, and a rebase that conflicts is
+// aborted, leaving the branch and the working tree exactly as they were.
+// Repositories with tracked local changes, an unfinished merge or rebase, or a
+// base that cannot be fetched are skipped untouched. `attempted` remembers a
+// conflict (and a failure notice) by the commits it saw, so the next pass
+// neither retries the same rebase nor repeats the notice; a new commit on
+// either side clears it. Results are per repository, so one repository does not
+// stop the others.
 export async function syncWorktreeBases(exec, workspace, { attempted = new Map() } = {}) {
   const results = [];
   const repos = [];
@@ -359,6 +360,18 @@ export async function syncWorktreeBases(exec, workspace, { attempted = new Map()
     if (info.error) {
       const stamp = `${info.head ?? ""}:${info.baseCommit ?? ""}`;
       const repeated = attempted.get(target.path)?.stamp === stamp;
+      // A conflicted rebase detaches HEAD, so inspectBase reports "not on a
+      // branch" before the checks below can see it. Leave it alone instead of
+      // failing or aborting it.
+      const local = { ...target, path: info.path };
+      const rebasing = await git(exec, local, ["rev-parse", "--verify", "--quiet", "REBASE_HEAD"]);
+      const merging = rebasing.ok ? { ok: false } : await git(exec, local, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]);
+      if (rebasing.ok || merging.ok) {
+        if (!repeated) attempted.set(target.path, { stamp, conflict: false });
+        repos.push(info);
+        results.push({ ...info, state: "skipped", message: rebasing.ok ? "仓库正处于变基中" : "仓库正处于合并中", notify: !repeated });
+        continue;
+      }
       if (!repeated) attempted.set(target.path, { stamp, conflict: false });
       repos.push(info);
       results.push({ ...info, state: "failed", message: info.error, notify: !repeated });
@@ -372,14 +385,10 @@ export async function syncWorktreeBases(exec, workspace, { attempted = new Map()
     const stamp = `${info.head}:${info.baseCommit}`;
     const entry = attempted.get(target.path);
     const repeated = entry?.stamp === stamp;
-    if (info.dirty) {
-      if (!repeated) attempted.set(target.path, { stamp, conflict: false });
-      repos.push(info);
-      results.push({ ...info, state: "skipped", message: "本地有未提交改动", notify: !repeated });
-      continue;
-    }
     const local = { ...target, path: info.path };
-    // Aborting another merge in progress would throw away its resolution.
+    // Aborting another merge or rebase in progress would throw away its
+    // resolution. This comes before the dirty check: a stopped merge or rebase
+    // shows its conflicted files as local changes.
     const merging = await git(exec, local, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]);
     if (merging.ok) {
       if (!repeated) attempted.set(target.path, { stamp, conflict: false });
@@ -387,36 +396,49 @@ export async function syncWorktreeBases(exec, workspace, { attempted = new Map()
       results.push({ ...info, state: "skipped", message: "仓库正处于合并中", notify: !repeated });
       continue;
     }
-    // Only a merge that failed on these same commits is presumed to fail the
+    const rebasing = await git(exec, local, ["rev-parse", "--verify", "--quiet", "REBASE_HEAD"]);
+    if (rebasing.ok) {
+      if (!repeated) attempted.set(target.path, { stamp, conflict: false });
+      repos.push(info);
+      results.push({ ...info, state: "skipped", message: "仓库正处于变基中", notify: !repeated });
+      continue;
+    }
+    if (info.dirty) {
+      if (!repeated) attempted.set(target.path, { stamp, conflict: false });
+      repos.push(info);
+      results.push({ ...info, state: "skipped", message: "本地有未提交改动", notify: !repeated });
+      continue;
+    }
+    // Only a rebase that failed on these same commits is presumed to fail the
     // same way again; a working tree that was merely dirty is retried.
     if (repeated && entry.conflict) {
       repos.push(info);
-      results.push({ ...info, state: "conflict", message: `与 ${info.base} 合并冲突或无法完成，已跳过；工作区未改变`, notify: false });
+      results.push({ ...info, state: "conflict", message: `与 ${info.base} 变基冲突或无法完成，已跳过；工作区未改变`, notify: false });
       continue;
     }
-    // A branch with none of its own commits only moves forward; otherwise the
-    // local commits stay and the base joins them in a merge commit.
-    const strategy = info.ahead > 0 ? "merge" : "fast-forward";
-    const merged = await git(exec, local, strategy === "merge"
-      ? ["merge", "--no-edit", "--quiet", "--", info.base]
+    // A branch with none of its own commits only moves forward; otherwise its
+    // commits are replayed on top of the base, so no merge commit is left.
+    const strategy = info.ahead > 0 ? "rebase" : "fast-forward";
+    const updated = await git(exec, local, strategy === "rebase"
+      ? ["rebase", "--quiet", "--", info.base]
       : ["merge", "--ff-only", "--quiet", "--", info.base], PULL_TIMEOUT);
-    if (!merged.ok) {
-      // A conflicted merge leaves MERGE_HEAD behind; aborting puts the branch
-      // and the working tree back. A merge refused before it started (an
+    if (!updated.ok) {
+      // A conflicted rebase leaves REBASE_HEAD behind; aborting puts the branch
+      // and the working tree back. A rebase refused before it started (an
       // untracked file in the way, a failing hook) has nothing to abort and is
       // tried again on a later pass.
-      const inMerge = await git(exec, local, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]);
-      const aborted = inMerge.ok ? await git(exec, local, ["merge", "--abort"], PULL_TIMEOUT) : { ok: false, err: "" };
+      const inRebase = await git(exec, local, ["rev-parse", "--verify", "--quiet", "REBASE_HEAD"]);
+      const aborted = inRebase.ok ? await git(exec, local, ["rebase", "--abort"], PULL_TIMEOUT) : { ok: false, err: "" };
       const after = await git(exec, local, ["rev-parse", "HEAD"]);
       const clean = await git(exec, local, ["status", "--porcelain=v1", "-uno"]);
       const restored = after.ok && after.out === info.head && clean.ok && !clean.out;
-      attempted.set(target.path, { stamp, conflict: inMerge.ok || !restored });
+      attempted.set(target.path, { stamp, conflict: inRebase.ok || !restored });
       repos.push(info);
       results.push({
         ...info, state: restored ? "conflict" : "failed", strategy, notify: true,
         message: restored
-          ? `与 ${info.base} 合并冲突或无法完成，已跳过；工作区未改变`
-          : `与 ${info.base} 合并失败，且未能自动恢复；请检查仓库${aborted.ok ? "" : `（${aborted.err || "git merge --abort 失败"}）`}`,
+          ? `与 ${info.base} 变基冲突或无法完成，已跳过；工作区未改变`
+          : `与 ${info.base} 变基失败，且未能自动恢复；请检查仓库${aborted.ok ? "" : `（${aborted.err || "git rebase --abort 失败"}）`}`,
       });
       continue;
     }

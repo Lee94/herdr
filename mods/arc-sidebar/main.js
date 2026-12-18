@@ -733,7 +733,7 @@ function gitUpdateNotice(name, results) {
   };
 }
 
-// The notice for a worktree's base branch, kept merged in by the periodic
+// The notice for a worktree's base branch, kept up to date by the periodic
 // scan. A conflict or a failure names the repository and says the worktree
 // was left as it was.
 function baseSyncNotice(name, results) {
@@ -741,15 +741,18 @@ function baseSyncNotice(name, results) {
   const updated = results.filter((repo) => repo.state === "updated");
   const skipped = results.filter((repo) => repo.state === "skipped" || repo.state === "conflict");
   const failed = results.filter((repo) => repo.state === "failed");
+  const incoming = (repo) => repo.merged ?? repo.behind;
   const lines = [
-    ...updated.map((repo) => `${label(repo)}：已合并 ${repo.base} 的 ${repo.merged ?? repo.behind} 个新提交`),
+    ...updated.map((repo) => repo.strategy === "fast-forward"
+      ? `${label(repo)}：已快进到 ${repo.base}（${incoming(repo)} 个新提交）`
+      : `${label(repo)}：已把 ${repo.base} 的 ${incoming(repo)} 个新提交变基进来`),
     ...skipped.map((repo) => `${label(repo)}：${repo.message}`),
     ...failed.map((repo) => `${label(repo)}：${repo.message}`),
   ];
   return {
-    title: failed.length ? "自动合并基准分支失败"
-      : skipped.length ? "自动合并基准分支已跳过"
-        : "已自动合并基准分支",
+    title: failed.length ? "自动同步基准分支失败"
+      : skipped.length ? "自动同步基准分支已跳过"
+        : "已自动同步基准分支",
     body: [name, ...lines].filter(Boolean).join("\n"),
     level: failed.length ? "error" : skipped.length ? "warning" : "success",
   };
@@ -1731,7 +1734,7 @@ export default class ArcSidebar extends View {
             if (this.gitSeq.get(scope) === token) this.gitStatus.set(scope, status);
           } catch {}
           // A worktree workspace also follows the base branch each repository
-          // started from. Only a merge that needs nothing from the user runs;
+          // started from. Only a rebase that needs nothing from the user runs;
           // anything else leaves the worktree alone and says so.
           if (ws.kind === "multi" && ws.mode === "worktree" && !this.gitUpdating.has(scope)) {
             try {
